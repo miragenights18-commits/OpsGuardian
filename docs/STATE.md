@@ -14,7 +14,7 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A00 | VERIFIED | Approved host, recorded preflight and deferred spend, frozen v2.3 under amended G0. |
 | A01a | VERIFIED | Conditional acceptance satisfied. 66 domain tests passed on Python 3.12.16 after the receipt correction. |
 | A01b | VERIFIED | Conditional acceptance satisfied (G1 complete). 78 tests (66 domain, 12 store) passed on Python 3.12.16 / SQLite 3.46.1; scoped checkpoint created. |
-| A02a | NOT_STARTED | none |
+| A02a | VERIFIED | Conditional acceptance satisfied (partial G2 only). 84 tests (66 domain, 12 store, 6 lab) passed on Python 3.12.16; scoped checkpoint pending commit. |
 | A02b | NOT_STARTED | none |
 | A03a | NOT_STARTED | none |
 | A03b | NOT_STARTED | none |
@@ -28,7 +28,13 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: A02a real lab application and fault harness after A01b checkpoint.
+Next: A02b gateway, Docker topology, and independent verifier (G2) after A02a checkpoint.
+
+## A02a progress
+
+- 2026-11-28T17:22:44Z — A02a IN_PROGRESS on G1 checkpoint `2aa4e0508cc1e035eefd753dbe260c857e05c667`.
+- 2026-11-28T17:25:10Z — A02a IMPLEMENTED_UNVERIFIED pending human acceptance. Added `lab/application/`, `lab/dependency/`, `lab/fixtures/`, `lab/fault_fixtures/`, and `tests/unit/lab/`. 5 lab tests (83 combined) passed; partial G2 lab proofs only (G2 remains unverified pending A02b).
+- 2026-11-28T17:30:20Z — A02a VERIFIED (partial G2 only) under operator conditional acceptance after focused review and additional edge regressions (84 combined tests: 66 domain, 12 store, 6 lab; snapshot byte-identical; pip check and whitespace checks clean). Scoped local checkpoint pending commit.
 
 ## A01b progress
 

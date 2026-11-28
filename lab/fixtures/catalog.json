@@ -1,0 +1,12 @@
+{
+  "products": [
+    {
+      "sku": "P100",
+      "unit_price_cents": 1200
+    },
+    {
+      "sku": "P200",
+      "unit_price_cents": 2500
+    }
+  ]
+}

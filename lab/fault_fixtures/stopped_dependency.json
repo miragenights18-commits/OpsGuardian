@@ -1,0 +1,11 @@
+{
+  "scenario": "dependency",
+  "description": "Catalog dependency container stopped while quote application process remains running",
+  "dependency_running": false,
+  "expected_observable_symptoms": {
+    "health_status": 200,
+    "ready_status": 503,
+    "products_status": 503,
+    "quote_status": 503
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "catalog_port": 8001,
+  "request_timeout_ms": 1000
+}
