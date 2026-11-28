@@ -12,6 +12,18 @@ dependencies = [
     "annotated-types==0.8.0",
     "typing-extensions==4.16.0",
     "typing-inspection==0.4.5",
+    "fastapi==0.165.0",
+    "starlette==1.10.0",
+    "uvicorn==0.55.0",
+    "httpx==0.29.0",
+    "httpcore==1.0.9",
+    "anyio==4.16.0",
+    "h11==0.16.0",
+    "click==8.5.1",
+    "annotated-doc==0.0.7",
+    "opentelemetry-api==1.45.2",
+    "certifi==2026.11.20",
+    "idna==3.20",
 ]
 
 [project.optional-dependencies]

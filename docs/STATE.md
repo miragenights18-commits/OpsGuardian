@@ -1,6 +1,6 @@
 # Project state — v2.3.0
 
-Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b) and G2 (A02a + A02b) are VERIFIED. Next ticket is A03a.
+Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b) and G2 (A02a + A02b) are VERIFIED; A03a is VERIFIED (partial G3). Next ticket is A03b.
 
 ## A00 decisions and pending checks
 
@@ -16,7 +16,7 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A01b | VERIFIED | Conditional acceptance satisfied (G1 complete). 78 tests (66 domain, 12 store) passed on Python 3.12.16 / SQLite 3.46.1; scoped checkpoint created. |
 | A02a | VERIFIED | Conditional acceptance satisfied (partial G2 only). 84 tests (66 domain, 12 store, 6 lab) passed on Python 3.12.16; scoped checkpoint pending commit. |
 | A02b | VERIFIED | Conditional acceptance satisfied for G2. 86 unit tests and 1 symmetric real Docker G2 integration test (61.07s) passed on opsguardian-test; scoped checkpoint pending commit. |
-| A03a | NOT_STARTED | none |
+| A03a | VERIFIED | Conditional acceptance satisfied (partial G3 only). 96 unit tests (66 domain, 12 store, 8 lab, 3 policy/registry, 7 runner UDS) passed on Python 3.12.16; scoped checkpoint pending commit. |
 | A03b | NOT_STARTED | none |
 | A06a | NOT_STARTED | none |
 | A04a | NOT_STARTED | none |
@@ -28,7 +28,14 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: A03a policy and runner protocol after A02b/G2 checkpoint.
+Next: Local checkpoint of A03a, then A03b (broker execution, journal, and candidate lifecycle to complete G3).
+
+## A03a progress
+
+- 2026-11-28T17:49:53Z — A03a IN_PROGRESS on A02b/G2 checkpoint `dafb420181bc2ed6ec2fcc187aaf02ada57c40a3`.
+- 2026-11-28T17:51:48Z — Operator authorized installing `fastapi==0.165.0`, `uvicorn==0.55.0`, `httpx==0.29.0` (and compatible transitive pins) alongside `pydantic==2.14.4` in `.venv` and `pyproject.toml`.
+- 2026-11-28T17:57:18Z — A03a IMPLEMENTED_UNVERIFIED pending human acceptance. Added `src/opsguardian/policy/`, `src/opsguardian/tools/registry.py`, `src/opsguardian/runner_client/`, `runner/ipc/`, `tests/unit/policy/`, and `tests/unit/runner/`. 95 unit tests passed; G3 remains incomplete until A03b.
+- 2026-11-28T18:06:51Z — A03a VERIFIED (partial G3 only) under operator conditional acceptance after focused acceptance review and regressions (`rollback_slot` blocked on `STOPPING` while safety `discard_candidate` allowed, `finalize_resolution` freshness/route/version binding, `POST /v1/operator/fault` duplicate vs conflicting `INTENT_CONFLICT`, extra operation argument rejection -> `422 INVALID_SCHEMA`, `ROUTE_CONFLICT` over UDS, and `RunnerClient` `>256 KiB` response cap). 96 unit tests passed in 11.19s; schema snapshot byte-identical; `pip check` and whitespace checks clean. Scoped local checkpoint pending commit.
 
 ## A02b progress
 
