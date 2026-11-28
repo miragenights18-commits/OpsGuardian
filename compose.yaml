@@ -1,0 +1,191 @@
+name: ${OPSGUARDIAN_NAMESPACE:-opsguardian-test}
+
+x-hardening: &hardening
+  user: "65532:65532"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=16m
+  mem_limit: 256m
+  cpus: "0.5"
+  pids_limit: 64
+  init: true
+
+services:
+  catalog-a:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: lab/docker/catalog.Dockerfile
+    image: opsguardian-lab-catalog:2.3.0
+    command: ["--host", "0.0.0.0", "--port", "8001", "--catalog", "/opt/opsguardian/lab/fixtures/catalog.json"]
+    networks:
+      slot_a_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.1.10
+        aliases:
+          - catalog-a
+
+  catalog-b:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: lab/docker/catalog.Dockerfile
+    image: opsguardian-lab-catalog:2.3.0
+    command: ["--host", "0.0.0.0", "--port", "8001", "--catalog", "/opt/opsguardian/lab/fixtures/catalog.json"]
+    networks:
+      slot_b_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.2.10
+        aliases:
+          - catalog-b
+
+  app-a:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: lab/docker/app.Dockerfile
+    image: opsguardian-lab-app:2.3.0
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--catalog-host"
+      - "catalog-a"
+      - "--config"
+      - "/run/opsguardian-slot-a/config.json"
+    volumes:
+      - "${SLOT_A_CONFIG_PATH:-./lab/fixtures/config.json}:/run/opsguardian-slot-a/config.json:ro"
+      - "${SLOT_A_PRICING_PATH:-./lab/application/pricing.py}:/opt/opsguardian/lab/application/pricing.py:ro"
+    depends_on:
+      - catalog-a
+    networks:
+      slot_a_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.1.20
+        aliases:
+          - app-a
+
+  app-b:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: lab/docker/app.Dockerfile
+    image: opsguardian-lab-app:2.3.0
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--catalog-host"
+      - "catalog-b"
+      - "--config"
+      - "/run/opsguardian-slot-b/config.json"
+    volumes:
+      - "${SLOT_B_CONFIG_PATH:-./lab/fixtures/config.json}:/run/opsguardian-slot-b/config.json:ro"
+      - "${SLOT_B_PRICING_PATH:-./lab/application/pricing.py}:/opt/opsguardian/lab/application/pricing.py:ro"
+    depends_on:
+      - catalog-b
+    networks:
+      slot_b_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.2.20
+        aliases:
+          - app-b
+
+  gateway:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: lab/docker/gateway.Dockerfile
+    image: opsguardian-lab-gateway:2.3.0
+    command:
+      - "--host"
+      - "${OPSGUARDIAN_NET_PREFIX:-172.30}.0.10"
+      - "--port"
+      - "${GATEWAY_PORT:-18081}"
+      - "--extra-bind"
+      - "${OPSGUARDIAN_NET_PREFIX:-172.30}.3.10:${GATEWAY_PORT:-18081}"
+      - "--route-file"
+      - "/run/opsguardian-route/active_route.json"
+      - "--app-a-host"
+      - "app-a"
+      - "--app-a-port"
+      - "8000"
+      - "--app-b-host"
+      - "app-b"
+      - "--app-b-port"
+      - "8000"
+    sysctls:
+      net.ipv4.ip_forward: "0"
+    volumes:
+      - "${ROUTE_DIR_PATH:?ROUTE_DIR_PATH must point to host route directory}:/run/opsguardian-route:ro"
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-18081}:${GATEWAY_PORT:-18081}"
+    networks:
+      frontend_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.0.10
+      verifier_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.3.10
+      slot_a_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.1.2
+      slot_b_net:
+        ipv4_address: ${OPSGUARDIAN_NET_PREFIX:-172.30}.2.2
+
+  verifier-candidate-a:
+    <<: *hardening
+    profiles: ["verifier"]
+    build:
+      context: .
+      dockerfile: lab/docker/verifier.Dockerfile
+    image: opsguardian-lab-verifier:2.3.0
+    command: ["--url", "http://app-a:8000", "--subject", "candidate"]
+    networks:
+      - slot_a_net
+
+  verifier-candidate-b:
+    <<: *hardening
+    profiles: ["verifier"]
+    build:
+      context: .
+      dockerfile: lab/docker/verifier.Dockerfile
+    image: opsguardian-lab-verifier:2.3.0
+    command: ["--url", "http://app-b:8000", "--subject", "candidate"]
+    networks:
+      - slot_b_net
+
+  verifier-active:
+    <<: *hardening
+    profiles: ["verifier"]
+    build:
+      context: .
+      dockerfile: lab/docker/verifier.Dockerfile
+    image: opsguardian-lab-verifier:2.3.0
+    command: ["--url", "http://${OPSGUARDIAN_NET_PREFIX:-172.30}.3.10:${GATEWAY_PORT:-18081}", "--subject", "active"]
+    networks:
+      - verifier_net
+
+networks:
+  frontend_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${OPSGUARDIAN_NET_PREFIX:-172.30}.0.0/24
+  slot_a_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${OPSGUARDIAN_NET_PREFIX:-172.30}.1.0/24
+  slot_b_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${OPSGUARDIAN_NET_PREFIX:-172.30}.2.0/24
+  verifier_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${OPSGUARDIAN_NET_PREFIX:-172.30}.3.0/24

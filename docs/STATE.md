@@ -1,6 +1,6 @@
 # Project state — v2.3.0
 
-Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b) is VERIFIED. Next ticket is A02a.
+Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b) and G2 (A02a + A02b) are VERIFIED. Next ticket is A03a.
 
 ## A00 decisions and pending checks
 
@@ -15,7 +15,7 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A01a | VERIFIED | Conditional acceptance satisfied. 66 domain tests passed on Python 3.12.16 after the receipt correction. |
 | A01b | VERIFIED | Conditional acceptance satisfied (G1 complete). 78 tests (66 domain, 12 store) passed on Python 3.12.16 / SQLite 3.46.1; scoped checkpoint created. |
 | A02a | VERIFIED | Conditional acceptance satisfied (partial G2 only). 84 tests (66 domain, 12 store, 6 lab) passed on Python 3.12.16; scoped checkpoint pending commit. |
-| A02b | NOT_STARTED | none |
+| A02b | VERIFIED | Conditional acceptance satisfied for G2. 86 unit tests and 1 symmetric real Docker G2 integration test (61.07s) passed on opsguardian-test; scoped checkpoint pending commit. |
 | A03a | NOT_STARTED | none |
 | A03b | NOT_STARTED | none |
 | A06a | NOT_STARTED | none |
@@ -28,7 +28,14 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: A02b gateway, Docker topology, and independent verifier (G2) after A02a checkpoint.
+Next: A03a policy and runner protocol after A02b/G2 checkpoint.
+
+## A02b progress
+
+- 2026-11-28T17:31:59Z — A02b IN_PROGRESS on A02a checkpoint `8ba92267bd16a8d156b9f484bff56c2714dc8e5c`.
+- 2026-11-28T17:35:21Z — Operator approved pulling and digest-pinning `python:3.12-slim-bookworm` (`sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64`) plus build-time pinned `pydantic==2.14.4` wheels and a 2s TCP connect negative egress probe to `1.1.1.1:443`.
+- 2026-11-28T17:40:44Z — A02b IMPLEMENTED_UNVERIFIED pending human acceptance. Added `lab/gateway/`, `lab/verifier/`, `lab/docker/`, `compose.yaml`, `scripts/bootstrap.py`, `tests/unit/lab/test_gateway_and_verifier.py`, and `tests/integration/lab/test_g2_topology.py`. 86 unit tests and 1 real Docker G2 integration test passed in `opsguardian-test`. G2 pending human acceptance.
+- 2026-11-28T17:48:46Z — A02b and G2 VERIFIED under operator conditional acceptance after adding parameterized live/test subnet prefixes, symmetric Slot-A/Slot-B and IPv6 probes, candidate verifier egress probe, S39 bootstrap restart/failure checks, mid-suite route-change `run_suite` failure test, and `ArtifactRef` digest mismatch tests (86 unit tests in 8.38s + 1 real Docker G2 test in 61.07s). Live namespace remains untested; G8 remains pending. Scoped local checkpoint pending commit.
 
 ## A02a progress
 
