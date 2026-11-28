@@ -1,9 +1,9 @@
-# AGENTS.md — single coding-assistant operating rules (v2.2)
+# AGENTS.md — single coding-assistant operating rules (v2.3)
 
 One development assistant implements this repository sequentially. OpsGuardian itself is a separate single runtime agent. Human operator approves architecture, permissions, paid calls and release. Do not delegate implementation to other coding agents or parallel branches.
 
 ## Before each task
-Read this file, ARCHITECTURE.md, docs/CONTRACTS.md (all, especially §§9–10), docs/MODULES.md, docs/ACCEPTANCE.md, docs/STATE.md, docs/HANDOFF.md, and ADRs. Inspect Git status, branch, recent commits, diffs, actual code and tests; if no Git yet, report it. Identify exact ticket, prerequisites, allowed paths, required acceptance tests. Do not assume existing docs mean code works. Architecture and accepted ADRs govern intent, CONTRACTS governs interfaces, MODULES governs scope/order, ACCEPTANCE governs proof, STATE/HANDOFF record facts. If conflict or missing contract, stop and propose ADR; never guess a safety-critical interface. A later accepted ADR must also be reflected in normative docs.
+Read this file, ARCHITECTURE.md, docs/CONTRACTS.md (all, especially §§9–10), docs/MODULES.md, docs/ACCEPTANCE.md, docs/STATE.md, docs/HANDOFF.md, and ADRs. Inspect Git status, branch, recent commits, diffs, actual code and tests; if no Git yet, report it. Identify exact ticket, prerequisites, allowed paths, required acceptance tests. Do not assume existing docs mean code works. Architecture and accepted ADRs govern intent, CONTRACTS governs interfaces, MODULES governs scope/order, ACCEPTANCE governs proof, STATE/HANDOFF record facts. Apply approved decisions and the stricter existing safety invariant to resolve minor wording conflicts. Stop for material conflicts or missing safety-critical interfaces with no approved resolution. A later accepted ADR must also be reflected in normative docs.
 
 ## Execution rules
 - Implement only the assigned ticket; no automatic next ticket. No application code for A00. Keep existing working files and uncommitted changes; no destructive Git, broad cleanup, push or merge without approval. One ticket at a time on a branch or sequential commits; human reviews diff and results. Use no external subagents.
@@ -20,3 +20,7 @@ Propose `docs/adr/NNNN-short-name.md` with date/status PROPOSED, problem, altern
 ## Minimal human prompt
 `Read AGENTS.md and follow ticket A01a in docs/MODULES.md. Stop at its acceptance gate.`
 Replace ticket ID only. For A00 use `Run A00 read-only preflight. Do not write application code.`
+
+## Development decisions
+
+The operator authorizes one coding assistant to choose routine implementation, safe uniquely determined DTO details, compatible approved dependency pins and scoped fixes. Record resolved contract details and tests before generating schemas. Defer later-module details only when they cannot affect this ticket. Consolidate material blockers involving permissions, trust, durable semantics, safety guarantees, scope, gates or unfixable prerequisites for operator approval. Operator acceptance remains required.

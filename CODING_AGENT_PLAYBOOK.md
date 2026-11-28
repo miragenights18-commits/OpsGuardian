@@ -1,4 +1,4 @@
-# Single coding assistant playbook — v2.2
+# Single coding assistant playbook — v2.3
 
 All implementation details live in docs/MODULES.md and the normative architecture/contract/acceptance files. This file is setup only, not a second source of implementation instructions. Use one assistant of your choice; do not use multiple reviewers, parallel agents or shared worktrees.
 

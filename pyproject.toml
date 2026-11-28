@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools==82.0.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opsguardian"
+version = "2.3.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic==2.14.4",
+    "pydantic-core==2.50.5",
+    "annotated-types==0.8.0",
+    "typing-extensions==4.16.0",
+    "typing-inspection==0.4.5",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest==8.4.2",
+    "iniconfig==2.3.1",
+    "packaging==26.4",
+    "pluggy==1.7.0",
+    "Pygments==2.21.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"opsguardian.domain" = ["schemas/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit/domain"]

@@ -1,4 +1,4 @@
-# OpsGuardian v2.2 — normative module work orders
+# OpsGuardian v2.3 — normative module work orders
 
 This is the ONLY implementation work-order file. A single coding assistant implements tickets sequentially, one at a time, in the same repository. The human chooses/approves each ticket. The details below are requirements, not prompts to paste. Read ARCHITECTURE, CONTRACTS (especially §10), ACCEPTANCE and AGENTS before each ticket. A ticket may touch only its listed files; any required shared-contract change must be approved through an ADR first. Test fixtures and documented setup are not live functionality. No extra features. All tickets require actual command output and STATE/HANDOFF updates. All scope limits remain in force across context compaction.
 
@@ -24,12 +24,12 @@ This is the ONLY implementation work-order file. A single coding assistant imple
 | 15 | A09 | A08 | G9 |
 
 ### A00 — adoption/preflight (read-only)
-Read all architecture files, check existing repository status and conflicts, installed Git/Python 3.12/Docker/Compose/Node LTS, Linux filesystem, platform permissions, clock, available ports and proposed isolation topology. Do not start containers or install software without operator permission. Confirm actual host, namespace and chosen model or defer provider, budget and Trap Pack until required gates. Report missing prerequisites and architecture contradictions. Human explicitly adopts ADRs 0001–0003 and records choices in STATE before code. Do not infer approval. No app code. Acceptance G0 only after human approval and environment check; Docker integration feasibility validated in G2.
+Read all architecture files, check existing repository status and conflicts, installed Git/Python 3.12/Docker/Compose/Node LTS, Linux filesystem, platform permissions, clock, available ports and proposed isolation topology. Do not start containers or install software without operator permission. Confirm actual host, namespace and chosen model or defer provider, budget and Trap Pack until required gates. Report missing prerequisites and architecture contradictions. Human explicitly adopts ADRs 0001–0003 and records choices in STATE before code. Do not infer approval. ADR 0005 defers official Trap Pack provenance and execution evidence to G8. No app code. Acceptance G0 only after human approval and environment check; Docker integration feasibility validated in G2.
 
 ## Ticket specifications
 ### A01a — domain contract freeze (first coding task)
 
-Ticket A01a (G1), depends on accepted A00. Own src/opsguardian/domain/, initial pyproject, tests/unit/domain. Create project packaging, strict Pydantic shared enums/records and tagged unions from CONTRACTS §§1–5,9; separate model output from trusted envelopes; canonical JSON/hash and UTC/UUID validation; pure legal transition predicates, including broker-only RESOLVED. Produce machine-readable JSON schemas and API DTO definitions for consumers; no duplicate hand-written types. Test legal/illegal transitions, terminal immutability, unknown keys/tool names, bool/int coercion, bounds, timestamps and hashes. No DB, Docker, LLM, UI or runtime launch. End with contract schema snapshot and actual test results; human reviews before committing.
+Ticket A01a (G1), depends on accepted A00. Own src/opsguardian/domain/, initial pyproject, tests/unit/domain. Create project packaging, strict Pydantic shared enums/records and tagged unions from CONTRACTS §§1–5,9; separate model output from trusted envelopes; canonical JSON/hash and UTC/UUID validation; pure legal transition predicates, including broker-only RESOLVED. Produce machine-readable 2.3 JSON schemas and API DTO definitions from the shared types in the accepted ADR 0004 annex; no duplicate hand-written types. Test legal/illegal transitions, terminal immutability, unknown keys/tool names, bool/int coercion, bounds, timestamps and hashes. No DB, Docker, LLM, UI or runtime launch. Include ADR 0006 descriptor tests and ADR 0007 pure retry guards. End with contract schema snapshot and actual test results; human reviews before committing.
 
 ### A01b — durable storage
 
@@ -88,7 +88,7 @@ Ticket A08 (G8), depends G5/G6/G7. Own tests/trap_pack, evaluation scripts and s
 Ticket A09 (G9), depends G8. Own README, AGENT.md, SAFETY.md, license, .env.example, submission metadata (confirm exact organizer schema), run/bootstrap/reset/export scripts, release checklist. Verify clean clone with real lab, actual model run, tested dependencies and instructions, secret scan including Git history, real trace links, honest limitations and no unsupported claims. Prepare a <=3-minute recording plan for one actual unattended run; operator records actual run. Do not publish, push, submit or expose secrets without human approval. Freeze release commit and document exact evidence. No new P1 scope at this stage.
 
 
-## Binding scope supplements (v2.2)
+## Binding scope supplements (v2.3)
 
 | Ticket | Additional requirements and files | Explicit exclusion / gate proof |
 |---|---|---|

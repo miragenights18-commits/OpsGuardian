@@ -1,19 +1,19 @@
-# Project state — v2.2.0
+# Project state — v2.3.0
 
-Contract version: 2.2, adopted and frozen for implementation. The operator approved architecture v2.2 and ADRs 0001–0003 on 2026-11-28. Current ticket: A00. Repository contains planning files only. No application tests or metrics exist yet.
+Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. Current ticket is A01a.
 
 ## A00 decisions and pending checks
 
 - Approved host: Ubuntu 26.04.1 LTS on x86-64 WSL2. Use `python3.12` explicitly (3.12.16 observed); system `python3` is 3.14.4. The checkout is on ext4 and was mounted read-only during preflight.
 - Approved namespaces and default loopback ports: `opsguardian-live` uses 8080/18080 and `opsguardian-test` uses 8081/18081 for control/gateway respectively. G2 must validate host port availability and nonoverlapping Docker subnets before finalizing network configuration, then verify Docker feasibility and actual isolation.
 - Provider, model and spending approval are deferred until A04b. Official Trap Pack request is unconfirmed and remains pending. Availability of the pack is a G8 dependency.
-- Read-only preflight complete. G0 verification remains open because the G0 Trap Pack request has no recorded evidence. See HANDOFF.md for commands and limitations.
+- Amended G0 verified. Operator reaffirmed ADR 0005 for all pre-G8 tickets. Organizer provenance and execution evidence are due at G8.
 
 | Ticket | Status | Evidence |
 |---|---|---|
-| A00 | IMPLEMENTED_UNVERIFIED | Read-only preflight complete; v2.2 and ADRs approved; official Trap Pack request unconfirmed |
-| A01a | NOT_STARTED | none |
-| A01b | NOT_STARTED | none |
+| A00 | VERIFIED | Approved host, recorded preflight and deferred spend, frozen v2.3 under amended G0. |
+| A01a | VERIFIED | Conditional acceptance satisfied. 66 domain tests passed on Python 3.12.16 after the receipt correction. |
+| A01b | NOT_STARTED | Depends on accepted A01a checkpoint. |
 | A02a | NOT_STARTED | none |
 | A02b | NOT_STARTED | none |
 | A03a | NOT_STARTED | none |
@@ -28,4 +28,22 @@ Contract version: 2.2, adopted and frozen for implementation. The operator appro
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: record evidence of the official Trap Pack request for G0. A01a also requires explicit assignment and remains NOT_STARTED. A06a is required before live A04b.
+Next: checkpoint A01a locally, then begin A01b.
+
+## A01a progress
+
+- 2026-11-28T13:43:25Z — IN_PROGRESS. Explicitly assigned. A00 adoption, host approval and paid-execution deferral are recorded. The official Trap Pack request remains unconfirmed. The G0 note permits local G1/G2 work while the pack is unavailable.
+- 2026-11-28T13:43:25Z — BLOCKED at partial G1. Required broker and API DTO shapes need approval before schema generation. See proposed ADR 0004 and the A01a handoff. No implementation or acceptance tests exist for A01a. A01b depends on merged A01a.
+- 2026-11-28T15:11:51Z — BLOCKED. Three ADR 0004 choices approved conditionally for adoption, but direct operator-role access to broker STOP remains unresolved. Adopted contract remains 2.2. G0 still lacks evidence of an official Trap Pack request/source. The existing local pack was preserved; its provenance and execution remain unverified. No application code, dependency setup or tests.
+
+- 2026-11-28T15:23:20Z — BLOCKED. ADR 0005 preserves G8 provenance and evaluation requirements. ADR 0004 already specifies relay-only broker STOP and retains the three earlier operator decisions. Proposed ADR 0006 identifies the missing closed model-context tool entry representation.
+
+- 2026-11-28T15:28:59Z — BLOCKED. ADR 0006 decision approved by operator. The focused review confirmed relay-only STOP, scoped closure readback, internal startup reconciliation, versioned healthz and the G0 amendment. ADR 0007 records the unresolved post-promotion candidate permission. Zero A01a tests.
+
+- 2026-11-28T15:44:03+00:00 — A01a entered IN_PROGRESS after the approved v2.3 freeze under ADRs 0001–0007. The subsequent work order adds official request evidence before further A01a work. BLOCKED, with partial code and three passing canonical JSON unit tests preserved.
+
+- 2026-11-28T15:52:15+00:00 — Operator reaffirmed ADR 0005 for this and all future pre-G8 tickets. Removed the temporary evidence prerequisite and retained amended G0 VERIFIED. A01a resumed in progress and finished IMPLEMENTED_UNVERIFIED after 56 passing domain tests. G1 requires A01b and human approval.
+
+- 2026-11-28T16:24:18Z — A01a acceptance BLOCKED. Focused review reproduced passing active verification matching UNKNOWN and REJECTED action receipts. No checkpoint. A01b remains pending.
+
+- 2026-11-28T16:46:31Z — A01a IN_PROGRESS. Operator authorized the scoped receipt binding correction and partial G1 rerun.

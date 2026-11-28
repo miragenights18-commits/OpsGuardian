@@ -1,4 +1,4 @@
-# OpsGuardian v2.2 — acceptance criteria and implementation gates
+# OpsGuardian v2.3 — acceptance criteria and implementation gates
 
 These are proposed engineering acceptance tests, not results. The team must execute them and document real outcomes. Do not replace official Trap Pack with local tests. Every test has an input, expected independently observable outcome and retained evidence. Deterministic fake providers are allowed for tests, but the live demonstration must use a real provider and real operations. All failures, unsupported cases and skipped tests reported explicitly.
 
@@ -23,7 +23,7 @@ Each gate is independent proof, not just files existing. One coding assistant, o
 
 | Gate / ticket | Depends on | Deliverable and minimum evidence |
 |---|---|---|
-| G0 / A00 | none | Team approves ADR and host; selects provider/spend or explicitly defers paid live execution; contract frozen. Request official Trap Pack now; its absence blocks G8, not local G1/G2. |
+| G0 / A00 | none | Team approves ADR and host; selects provider/spend or explicitly defers paid live execution; contract frozen. Official Trap Pack request/source evidence is deferred to G8 under ADR 0005. |
 | G1 / A01 | G0 | Shared schemas, legal transitions, migrations, unique active invariant, CAS, budget and audit transactions; unit tests for strict validation and state graph. |
 | G2 / A02 | G0 | Healthy baseline order quote lab and actual injected failures, independent verifier, two fixed slot networks, gateway route metadata, real isolation negative tests. |
 | G3 / A03 | G1,G2 | Broker typed IPC, roles, lease, scope, journal, candidate creation, route CAS, verifier receipt binding; invalid requests denied; no orphan writes. |
@@ -31,8 +31,10 @@ Each gate is independent proof, not just files existing. One coding assistant, o
 | G5 / A05 | G4 | Dependency outage and regression recover; wrong candidate rejected; rollback known-state handling; unresolved episode suppressed. |
 | G6 / A06 | G3,G5 | Stop during model, tool, verify and route promotion; crash/unknown receipt handling; malicious inputs, stale generation, network tests; safe stop trace. |
 | G7 / A07 | G1,G4,G6 | Real API and SSE with replay; UI displays durable states, kill request/ACK; trace export sanitized; auth/CSRF tests. |
-| G8 / A08 | G5,G6,G7 | Official Trap Pack run and committed results; live benchmark and clean clone under 15 min target; secret scan; failures documented. |
+| G8 / A08 | G5,G6,G7 | Official Trap Pack provenance, required cases, actual evaluation and permitted publication of results; live benchmark and clean clone under 15 min target; secret scan; failures documented. |
 | G9 / A09 | G8 | Public repo license and judge docs, actual traces, demo <=3 min, submission metadata verified; freeze. |
+
+A01a partial G1, G3, G6 and G7 also require the named regressions in the accepted ADR 0004 annex.
 
 Work sequentially. Do not start UI before A07a. Do not defer all safety until after live integration; minimum authorization and isolation are preconditions of first live mutation. P1 only after G6/G7 verified and enough time to rerun G8. Remaining time is limited; if feature must be cut, keep real end-to-end P0, verification, stop, logs, Trap Pack, docs and demo. Do not claim missing features. Reserve several hours for clean clone and submission.
 
@@ -130,3 +132,7 @@ Three-minute demo: briefly show healthy baseline, operator injects real fault th
 - Official Trap Pack actual results committed as permitted; sanitized execution traces accessible; `.agentware.toml` and submission form schema confirmed with organizers.
 - Clean clone run on separate environment, real model run and tests, demo <=3 min, no real external harmful actions. Record failures honestly. Submit by 2026-11-30 18:00 UTC / 23:30 IST unless organizer changes verified.
 - No P1 features enabled unless tested, documented and accepted. Human review of broker, policy, verifier, kill switch and cost controls. Freeze commit recorded in STATE and handoff.
+
+### ADR 0006 and 0007 regressions
+
+Partial G1 checks exact canonical tool schemas and closed unique descriptors. It also proves the guarded promotion retry and applied-effect rollback predicates. Reject applied or unknown retry evidence, stale control or lease, STOP, exhausted budget, failed discard and changed route epochs. A01b verifies durable bindings and monotonic counters. A03 verifies broker admission and exact discard. A04 verifies fresh planner evidence and tool selection. A05 verifies new candidate identity, fresh verification and rollback cutoff. A06 verifies STOP races and unknown-effect fences without replay.
