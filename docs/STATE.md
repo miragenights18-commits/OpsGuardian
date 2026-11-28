@@ -1,6 +1,6 @@
 # Project state — v2.3.0
 
-Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. Current ticket is A01a.
+Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b) is VERIFIED. Next ticket is A02a.
 
 ## A00 decisions and pending checks
 
@@ -13,7 +13,7 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 |---|---|---|
 | A00 | VERIFIED | Approved host, recorded preflight and deferred spend, frozen v2.3 under amended G0. |
 | A01a | VERIFIED | Conditional acceptance satisfied. 66 domain tests passed on Python 3.12.16 after the receipt correction. |
-| A01b | NOT_STARTED | Depends on accepted A01a checkpoint. |
+| A01b | VERIFIED | Conditional acceptance satisfied (G1 complete). 78 tests (66 domain, 12 store) passed on Python 3.12.16 / SQLite 3.46.1; scoped checkpoint created. |
 | A02a | NOT_STARTED | none |
 | A02b | NOT_STARTED | none |
 | A03a | NOT_STARTED | none |
@@ -28,7 +28,13 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: checkpoint A01a locally, then begin A01b.
+Next: A02a real lab application and fault harness after A01b checkpoint.
+
+## A01b progress
+
+- 2026-11-28T17:06:22Z — A01b IN_PROGRESS after Antigravity takeover verification on HEAD `5200490fd29580e0ed32981280357c2f882b92d3`.
+- 2026-11-28T17:12:39Z — A01b IMPLEMENTED_UNVERIFIED pending human acceptance. Added `migrations/0001_initial.sql`, `src/opsguardian/store/`, and `tests/unit/store/`. 77 tests (66 domain, 11 store) passed. Full G1 pending human acceptance.
+- 2026-11-28T17:21:30Z — A01b and G1 VERIFIED under operator conditional acceptance after focused storage review and additional regressions (78 tests: 66 domain, 12 store; snapshot byte-identical; pip check and whitespace checks clean). Scoped local checkpoint pending commit.
 
 ## A01a progress
 
