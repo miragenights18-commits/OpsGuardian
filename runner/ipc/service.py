@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import sqlite3
 import threading
@@ -39,7 +40,7 @@ from opsguardian.store import (
     StoreReader,
     utc_now,
 )
-from opsguardian.store.db import write_tx
+from opsguardian.store.db import parse_utc_ms, write_tx
 
 
 def _utc_plus_seconds(stamp: str, seconds: int) -> str:
@@ -66,6 +67,7 @@ class BrokerProtocolService:
         allow_test_executor: bool = False,
         lease_seconds: int = 10,
         gate: threading.RLock | None = None,
+        on_stop_requested: Callable[[ControlSnapshot], None] | None = None,
     ) -> None:
         if executor is not None and not allow_test_executor and getattr(executor, "is_test_double", False):
             raise ValueError("TEST executor double requires explicit allow_test_executor=True")
@@ -76,13 +78,46 @@ class BrokerProtocolService:
         self.executor = executor
         self.allow_test_executor = allow_test_executor
         self.lease_seconds = lease_seconds
+        self.on_stop_requested = on_stop_requested
+
+    def _resolve_safety_mode(self, envelope: ActionEnvelope, *, safety: bool) -> bool:
+        if safety:
+            return True
+        op = envelope.operation.name
+        if op not in ("discard_candidate", "rollback_slot", "verify_active", "reconcile"):
+            return False
+        ctrl = self.reader.get_control_snapshot()
+        if ctrl.state == "STOPPING" and op in ("discard_candidate", "reconcile"):
+            return True
+        if ctrl.state != "RUNNING":
+            return False
+        counters = self.conn.execute(
+            "SELECT normal_ops, deadline_at FROM broker_counters WHERE incident_id = ?",
+            (envelope.incident_id,),
+        ).fetchone()
+        if counters is None:
+            return False
+        now_ms = parse_utc_ms(utc_now())
+        deadline_ms = min(parse_utc_ms(counters["deadline_at"]), parse_utc_ms(envelope.deadline_at))
+        normal_exhausted = int(counters["normal_ops"]) >= 20 or now_ms >= deadline_ms
+        if not normal_exhausted:
+            return False
+        if op in ("discard_candidate", "reconcile", "rollback_slot"):
+            return True
+        if op == "verify_active":
+            inc_row = self.conn.execute(
+                "SELECT recovery_mode FROM incidents WHERE id = ?", (envelope.incident_id,)
+            ).fetchone()
+            return inc_row is not None and inc_row["recovery_mode"] == "rollback"
+        return False
 
     def dispatch(self, envelope: ActionEnvelope, *, safety: bool = False) -> tuple[int, Acceptance | Receipt]:
         is_test = bool(self.executor is not None and getattr(self.executor, "is_test_double", False))
         expected_suite_sha = getattr(getattr(self.executor, "config", None), "expected_suite_sha256", None)
         with self._gate:
+            effective_safety = self._resolve_safety_mode(envelope, safety=safety)
             admitted, duplicate = self.broker_store.admit_action(
-                envelope, safety=safety, expected_suite_sha256=expected_suite_sha
+                envelope, safety=effective_safety, expected_suite_sha256=expected_suite_sha
             )
             if duplicate:
                 if isinstance(admitted, Acceptance):
@@ -99,6 +134,11 @@ class BrokerProtocolService:
             receipt = self.executor.execute(envelope)
         except Exception as exc:
             with self._gate:
+                cur_row = self.conn.execute(
+                    "SELECT phase FROM broker_receipts WHERE action_id = ?", (envelope.action_id,)
+                ).fetchone()
+                if cur_row is not None and cur_row["phase"] in ("FINISHED", "REJECTED", "UNKNOWN"):
+                    return 200, self.reader.get_receipt(envelope.action_id)
                 try:
                     self.broker_store.mark_recovery_required(
                         reason=f"executor exception on {envelope.operation.name}: {type(exc).__name__}"
@@ -116,6 +156,11 @@ class BrokerProtocolService:
         if receipt is None:
             return 202, admitted
         with self._gate:
+            cur_row = self.conn.execute(
+                "SELECT phase FROM broker_receipts WHERE action_id = ?", (envelope.action_id,)
+            ).fetchone()
+            if cur_row is not None and cur_row["phase"] in ("FINISHED", "REJECTED", "UNKNOWN"):
+                return 200, self.reader.get_receipt(envelope.action_id)
             try:
                 persisted = self.broker_store.record_action_result(receipt, envelope)
             except Exception as exc:
@@ -143,17 +188,26 @@ class BrokerProtocolService:
             return self.reader.get_control_snapshot()
 
     def stop(self, _req: StopRequest) -> tuple[int, ControlSnapshot]:
+        tracker = getattr(getattr(self.executor, "lab", None), "tracker", None)
+        if tracker is not None and hasattr(tracker, "begin_fence"):
+            tracker.begin_fence()
         with self._gate:
             snap = self.broker_store.request_stop(reason="stop relay requested")
             status = 202 if snap.state == "STOPPING" else 200
-            return status, snap
+        if self.on_stop_requested is not None:
+            self.on_stop_requested(snap)
+        return status, snap
 
     def reset(self, req: ResetRequest) -> ControlSnapshot:
         with self._gate:
-            return self.broker_store.reset_control(
+            snap = self.broker_store.reset_control(
                 expected_generation=req.expected_generation,
                 reason="operator reset",
             )
+            tracker = getattr(getattr(self.executor, "lab", None), "tracker", None)
+            if tracker is not None and hasattr(tracker, "clear_fence"):
+                tracker.clear_fence()
+            return snap
 
     def rearm(self, req: RearmRequest) -> RearmResponse:
         with self._gate:
@@ -168,11 +222,18 @@ class BrokerProtocolService:
         with self._gate:
             now = utc_now()
             expires_at = _utc_plus_seconds(now, self.lease_seconds)
+            inc_row = self.conn.execute(
+                "SELECT deadline_at FROM incidents WHERE id = ?", (req.incident_id,)
+            ).fetchone()
+            safety_deadline_at = (
+                _utc_plus_seconds(inc_row["deadline_at"], 90) if inc_row is not None else None
+            )
             lease = self.broker_store.acquire_lease(
                 incident_id=req.incident_id,
                 target_id=req.target_id,
                 generation=req.generation,
                 expires_at=expires_at,
+                safety_deadline_at=safety_deadline_at,
                 now=now,
             )
             return LeaseAcquireResponse(

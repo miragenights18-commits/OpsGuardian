@@ -18,7 +18,7 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A02b | VERIFIED | Conditional acceptance satisfied for G2. 86 unit tests and 1 symmetric real Docker G2 integration test (61.07s) passed on opsguardian-test; scoped checkpoint pending commit. |
 | A03a | VERIFIED | Conditional acceptance satisfied (partial G3 only). 96 unit tests (66 domain, 12 store, 8 lab, 3 policy/registry, 7 runner UDS) passed on Python 3.12.16; committed (`89d25c26a2f2ad8596010fc49337557b28e22023`). |
 | A03b | VERIFIED | Conditional acceptance satisfied for G3. 106 unit tests (15.18s) and 1 real Docker/UDS G3 integration test (70.85s) passed on Python 3.12.16 in `opsguardian-test`. |
-| A06a | NOT_STARTED | none |
+| A06a | VERIFIED | Conditional acceptance satisfied (minimum safety gate only, not full G6; `A06b` remains). 118 unit tests (`19.50s`) plus real Docker A06a (`47.59s`) and G3 (`77.81s`) integration tests passed on Python 3.12.16 in `opsguardian-test`. |
 | A04a | NOT_STARTED | none |
 | A04b | NOT_STARTED | none |
 | A05 | NOT_STARTED | none |
@@ -28,7 +28,13 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: Implement A06a (minimum STOP supervisor, relay/control fencing, lease watchdog, and quiescence reconciliation before any live model work).
+Next: Implement A04a (automatic monitor and fixed bounded incident lifecycle before A04b model adapter).
+
+## A06a progress
+
+- 2026-11-29T17:23:00Z — A06a IN_PROGRESS on G3 checkpoint `6af0c77889d237a2e86adbb5b9eb80aa9ecb7765`. Plan covers `S18–S25`, `S30`, `S32–S34`, `S39–S46`, `S50`, and ADR 0004 annex G6 regressions (`test_unknown_reconciliation_preserves_original_and_fence`, `test_stop_races_close_without_false_ack`).
+- 2026-11-29T17:51:00Z — A06a IMPLEMENTED_UNVERIFIED pending human acceptance. Added `runner/locks.py`, `runner/supervisor.py`, `runner/relay.py`, `scripts/run.py`, `scripts/reset_lab.py`, `tests/unit/runner/test_a06a_stop_and_watchdog.py`, and `tests/integration/runner/test_a06a_stop_integration.py`, plus supporting updates in `src/opsguardian/store/broker.py`, `src/opsguardian/runner_client/`, `runner/lab_ops.py`, `runner/ipc/service.py`, `runner/executor.py`, and `tests/unit/runner/test_broker_unit_faults.py`. Passed 115 unit tests (`19.05s`) and real Docker integration tests in `opsguardian-test` (`test_a06a_stop_integration.py` `46.14s`, `test_broker_g3_integration.py` `70.60s`), with schema snapshot unchanged, `pip check` clean, and zero leftover Docker containers/networks.
+- 2026-11-29T18:05:00Z — A06a VERIFIED (minimum safety gate only; full G6 deferred to `A06b`) under operator conditional acceptance after focused concurrency/security fixes: atomic `SubprocessTracker` STOP fence vs `keep_fenced=False` on single-incident lease expiry (`runner/lab_ops.py`, `runner/supervisor.py`, `runner/ipc/service.py`, `scripts/run.py`), successor-lease identity guards on `BrokerStore.expire_lease` (`src/opsguardian/store/broker.py`), moving external Docker/gateway I/O outside `self.gate` in `_op_rollback_slot` and `_op_reconcile` (`runner/executor.py`), plus 3 added unit regressions (`118 passed in 19.50s`), real Docker A06a (`47.59s`) and G3 (`77.81s`) integration passes, schema snapshot unchanged, `pip check` clean, and clean Docker teardown. Scoped local checkpoint follows before A04a.
 
 ## A03b progress
 

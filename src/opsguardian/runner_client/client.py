@@ -1,12 +1,19 @@
 """Typed HTTPX Unix-domain socket client (no TCP fallback, proxy inheritance, or blind retries)."""
 
+from datetime import datetime, timezone
 from pathlib import Path
 import stat
 from typing import TypeVar
 
 import httpx
 
-from opsguardian.domain.api import ErrorResponse
+from opsguardian.domain.api import (
+    AvailableControl,
+    ControlObservation,
+    ErrorResponse,
+    HealthResponse,
+    UnavailableControl,
+)
 from opsguardian.domain.broker import (
     Acceptance,
     ActionEnvelope,
@@ -175,3 +182,30 @@ class RunnerClient:
     def get_operator_receipt(self, operation_id: str) -> OperatorReceipt:
         _, raw = self._request("GET", f"/v1/operator/receipts/{operation_id}")
         return self._parse(OperatorReceipt, raw)
+
+
+def _utc_now_str() -> str:
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
+def observe_runner_health_and_control(
+    socket_path: str | Path,
+    *,
+    token: str,
+    timeout_s: float = 1.0,
+) -> tuple[HealthResponse, ControlObservation]:
+    """Perform a bounded UDS reachability check using shared v2.3 healthz/control DTOs."""
+    observed_at = _utc_now_str()
+    try:
+        with RunnerClient(socket_path, token=token, timeout_s=timeout_s) as client:
+            snap = client.get_control()
+        return (
+            HealthResponse(schema_version="2.3", process_ok=True, runner_reachable=True),
+            AvailableControl(kind="available", observed_at=observed_at, snapshot=snap),
+        )
+    except (RunnerTransportError, RunnerProtocolError, OSError, ValueError):
+        return (
+            HealthResponse(schema_version="2.3", process_ok=True, runner_reachable=False),
+            UnavailableControl(kind="unavailable", observed_at=observed_at, error_code="TRANSPORT"),
+        )

@@ -194,8 +194,14 @@ class BrokerStore:
             pending_route = self.conn.execute(
                 "SELECT COUNT(*) AS cnt FROM route_state WHERE pending_operation = 1"
             ).fetchone()["cnt"]
-            if int(in_flight) > 0 or int(pending_route) > 0:
-                raise UnknownEffectError("cannot acknowledge stop while operations are in flight")
+            pending_receipts = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM broker_receipts WHERE phase IN ('ACCEPTED', 'RUNNING')"
+            ).fetchone()["cnt"]
+            pending_op_ops = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM operator_operations WHERE phase IN ('ACCEPTED', 'RUNNING')"
+            ).fetchone()["cnt"]
+            if int(in_flight) > 0 or int(pending_route) > 0 or int(pending_receipts) > 0 or int(pending_op_ops) > 0:
+                raise UnknownEffectError("cannot acknowledge stop while operations are in flight or unreconciled")
             self.conn.execute(
                 """
                 UPDATE control_state
@@ -291,8 +297,8 @@ class BrokerStore:
                 raise InvalidStateError("control_state missing")
             if int(ctrl["generation"]) != expected_generation:
                 raise StaleGenerationError("reset generation mismatch")
-            if ctrl["state"] == "STOPPING" or not bool(ctrl["reconciled"]):
-                raise InvalidStateError("cannot reset unreconciled or stopping control state")
+            if ctrl["state"] not in ("STOPPED", "RUNNING") or not bool(ctrl["reconciled"]):
+                raise InvalidStateError("cannot reset unreconciled, stopping, or recovery-fenced control state")
             active_inc = self.conn.execute(
                 "SELECT id FROM incidents WHERE terminal_at IS NULL"
             ).fetchone()
@@ -303,7 +309,20 @@ class BrokerStore:
             pending_route = self.conn.execute(
                 "SELECT COUNT(*) AS cnt FROM route_state WHERE pending_operation = 1"
             ).fetchone()["cnt"]
-            if active_inc is not None or active_lease is not None or int(in_flight) > 0 or int(pending_route) > 0:
+            pending_receipts = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM broker_receipts WHERE phase IN ('ACCEPTED', 'RUNNING')"
+            ).fetchone()["cnt"]
+            pending_op_ops = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM operator_operations WHERE phase IN ('ACCEPTED', 'RUNNING')"
+            ).fetchone()["cnt"]
+            if (
+                active_inc is not None
+                or active_lease is not None
+                or int(in_flight) > 0
+                or int(pending_route) > 0
+                or int(pending_receipts) > 0
+                or int(pending_op_ops) > 0
+            ):
                 raise InvalidStateError("cannot reset while incident, lease, or operation is active")
 
             new_gen = expected_generation + 1
@@ -1918,6 +1937,210 @@ class BrokerStore:
                 state_to=terminal_state,
                 summary=f"incident closed ({outcome})",
                 error_code=error_code,
+                sanitized_details={"episode_id": after.episode_id, "outcome": outcome},
+            )
+            return after
+
+    def expire_lease(
+        self,
+        *,
+        target_id: Target = "orders-lab",
+        fence_control: bool = True,
+        force: bool = False,
+        expected_lease_id: str | None = None,
+        expected_incident_id: str | None = None,
+        expected_generation: int | None = None,
+        now: str | None = None,
+    ) -> Lease | None:
+        """Expire an elapsed (or forced) target lease matching optional identity guards and fence generation."""
+        stamp = now or utc_now()
+        with write_tx(self.conn):
+            row = self.conn.execute(
+                "SELECT * FROM leases WHERE target_id = ?", (target_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            lease = hydrate_lease(row)
+            if expected_lease_id is not None and lease.lease_id != expected_lease_id:
+                return None
+            if expected_incident_id is not None and lease.incident_id != expected_incident_id:
+                return None
+            if expected_generation is not None and lease.generation != expected_generation:
+                return None
+            if not force and parse_utc_ms(stamp) < parse_utc_ms(lease.expires_at):
+                return None
+            ctrl = self.conn.execute("SELECT * FROM control_state WHERE id = 1").fetchone()
+            if ctrl is None:
+                raise InvalidStateError("control_state missing")
+            cur_gen = int(ctrl["generation"])
+            new_gen = cur_gen + 1 if (fence_control and ctrl["state"] == "RUNNING") else cur_gen
+            if new_gen != cur_gen:
+                self.conn.execute(
+                    "UPDATE control_state SET generation = ?, updated_at = ? WHERE id = 1",
+                    (new_gen, stamp),
+                )
+            self.conn.execute("DELETE FROM leases WHERE lease_id = ?", (lease.lease_id,))
+            self.conn.execute(
+                "UPDATE incidents SET lease_id = NULL, updated_at = ? WHERE id = ? AND lease_id = ?",
+                (stamp, lease.incident_id, lease.lease_id),
+            )
+            self.conn.execute(
+                "UPDATE monitor_episodes SET failure_streak = 0, healthy_streak = 0, updated_at = ? WHERE target_id = ?",
+                (stamp, target_id),
+            )
+            append_audit_event(
+                self.conn,
+                timestamp=stamp,
+                incident_id=lease.incident_id,
+                generation=new_gen,
+                event_type="LEASE_EXPIRED",
+                actor="broker",
+                summary="target lease expired; generation fenced",
+                error_code="LEASE_LOST",
+                sanitized_details={"lease_id": lease.lease_id},
+            )
+            return lease
+
+    def terminalize_interrupted_incident(
+        self,
+        *,
+        incident_id: str | None = None,
+        acknowledged_stop: bool = False,
+        unknown_or_unfinished_active: bool = False,
+        error_code: ErrorCode | None = None,
+        reason: str = "broker interruption closure",
+        now: str | None = None,
+    ) -> Incident | None:
+        """Atomically terminalize an interrupted nonterminal incident under broker gate (CONTRACTS §10.1)."""
+        stamp = now or utc_now()
+        with write_tx(self.conn):
+            ctrl = self.conn.execute("SELECT * FROM control_state WHERE id = 1").fetchone()
+            if ctrl is None:
+                raise InvalidStateError("control_state missing")
+            generation = int(ctrl["generation"])
+            if incident_id is not None:
+                inc_row = self.conn.execute(
+                    "SELECT * FROM incidents WHERE id = ? AND terminal_at IS NULL", (incident_id,)
+                ).fetchone()
+            else:
+                inc_row = self.conn.execute(
+                    "SELECT * FROM incidents WHERE terminal_at IS NULL LIMIT 1"
+                ).fetchone()
+            if inc_row is None:
+                return None
+            before = hydrate_incident(inc_row)
+
+            has_unknown = bool(
+                self.conn.execute(
+                    "SELECT 1 FROM broker_receipts WHERE incident_id = ? AND phase IN ('ACCEPTED', 'RUNNING', 'UNKNOWN') LIMIT 1",
+                    (before.id,),
+                ).fetchone()
+            )
+            has_pending_route = bool(
+                self.conn.execute(
+                    "SELECT 1 FROM route_journal WHERE incident_id = ? AND outcome_effect IN ('pending', 'unknown') LIMIT 1",
+                    (before.id,),
+                ).fetchone()
+            )
+            has_applied_or_attempt = bool(
+                before.attempt_count > 0
+                or before.recovery_mode in ("candidate", "dependency", "rollback")
+                or self.conn.execute(
+                    "SELECT 1 FROM route_journal WHERE incident_id = ? AND outcome_effect = 'applied' LIMIT 1",
+                    (before.id,),
+                ).fetchone()
+            )
+
+            if unknown_or_unfinished_active or has_unknown or has_pending_route or ctrl["state"] == "RECOVERY_REQUIRED":
+                terminal_state: IncidentState = "RECOVERY_REQUIRED"
+                derived_err: ErrorCode = error_code or "UNKNOWN_EFFECT"
+            elif acknowledged_stop and not has_applied_or_attempt:
+                terminal_state = "CANCELLED"
+                derived_err = error_code or "CANCELLED"
+            elif acknowledged_stop and before.state in (
+                "DETECTED", "INVESTIGATING", "PLANNING", "EXECUTING", "VERIFYING_CANDIDATE"
+            ):
+                # Candidate/pre-promotion work did not alter active route; active unchanged -> CANCELLED.
+                terminal_state = "CANCELLED"
+                derived_err = error_code or "CANCELLED"
+            elif has_applied_or_attempt:
+                terminal_state = "FAILED_SAFE"
+                derived_err = error_code or "DEADLINE"
+            else:
+                terminal_state = "ESCALATED"
+                derived_err = error_code or "LEASE_LOST"
+
+            outcome = TERMINAL_OUTCOMES[terminal_state]
+            payload = before.model_dump(mode="json", exclude_unset=True)
+            payload.update(
+                {
+                    "state": terminal_state,
+                    "version": before.version + 1,
+                    "updated_at": stamp,
+                    "terminal_at": stamp,
+                    "outcome": outcome,
+                    "error_code": derived_err,
+                }
+            )
+            payload.pop("lease_id", None)
+            after = Incident.model_validate(payload)
+
+            cur = self.conn.execute(
+                """
+                UPDATE incidents
+                SET state = ?, version = ?, updated_at = ?, terminal_at = ?,
+                    outcome = ?, error_code = ?, lease_id = NULL
+                WHERE id = ? AND version = ? AND terminal_at IS NULL
+                """,
+                (
+                    after.state,
+                    after.version,
+                    after.updated_at,
+                    after.terminal_at,
+                    after.outcome,
+                    after.error_code,
+                    after.id,
+                    before.version,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise ConflictError("concurrent interruption terminalization detected")
+
+            self.conn.execute(
+                """
+                UPDATE monitor_episodes
+                SET active_incident_id = NULL, suppressed = 1, failure_streak = 0,
+                    healthy_streak = 0, updated_at = ?
+                WHERE target_id = ?
+                """,
+                (stamp, before.target_id),
+            )
+            held_lease = self.conn.execute(
+                "SELECT lease_id FROM leases WHERE incident_id = ?", (before.id,)
+            ).fetchone()
+            if held_lease is not None:
+                self.conn.execute("DELETE FROM leases WHERE lease_id = ?", (held_lease["lease_id"],))
+                append_audit_event(
+                    self.conn,
+                    timestamp=stamp,
+                    incident_id=after.id,
+                    generation=generation,
+                    event_type="LEASE_RELEASED",
+                    actor="broker",
+                    summary="lease released on interruption closure",
+                    sanitized_details={"lease_id": held_lease["lease_id"]},
+                )
+            append_audit_event(
+                self.conn,
+                timestamp=stamp,
+                incident_id=after.id,
+                generation=generation,
+                event_type="INCIDENT_CLOSED",
+                actor="broker",
+                state_from=before.state,
+                state_to=terminal_state,
+                summary=f"{reason} ({outcome})",
+                error_code=derived_err,
                 sanitized_details={"episode_id": after.episode_id, "outcome": outcome},
             )
             return after

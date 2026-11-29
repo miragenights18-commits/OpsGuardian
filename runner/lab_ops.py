@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from typing import Any, Literal, Protocol
 from urllib.error import HTTPError, URLError
@@ -115,9 +116,98 @@ def _minimal_compose_env(config: BrokerConfig) -> dict[str, str]:
     return env
 
 
+class SubprocessTracker:
+    """Thread-safe tracker for broker child process groups supporting bounded TERM->KILL cancellation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[int, tuple[subprocess.Popen[str], str, str]] = {}
+        self._killed_records: list[tuple[str, str]] = []
+        self._fenced: bool = False
+
+    def begin_fence(self) -> None:
+        """Atomically block new subprocess spawns once STOP/RECOVERY cancellation begins."""
+        with self._lock:
+            self._fenced = True
+
+    def clear_fence(self) -> None:
+        """Clear STOP spawn fence after control returns to reconciled RUNNING via RESET."""
+        with self._lock:
+            self._fenced = False
+
+    def is_fenced(self) -> bool:
+        with self._lock:
+            return self._fenced
+
+    def register(self, proc: subprocess.Popen[str], *, kind: str, label: str) -> bool:
+        """Register child process group atomically against STOP fence; returns False if killed immediately."""
+        with self._lock:
+            if self._fenced:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                self._killed_records.append((kind, label))
+                return False
+            self._active[proc.pid] = (proc, kind, label)
+            return True
+
+    def unregister(self, pid: int) -> None:
+        with self._lock:
+            self._active.pop(pid, None)
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def drain_killed_records(self) -> list[tuple[str, str]]:
+        with self._lock:
+            out = list(self._killed_records)
+            self._killed_records.clear()
+            return out
+
+    def terminate_active(self, *, grace_s: float = 0.4, keep_fenced: bool = True) -> list[tuple[str, str]]:
+        """Terminate active tracked process groups; optionally keep STOP fence armed across settle."""
+        with self._lock:
+            if keep_fenced:
+                self._fenced = True
+            snapshot = list(self._active.items())
+        if not snapshot:
+            return []
+        for pid, (proc, kind, label) in snapshot:
+            if proc.poll() is None:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                with self._lock:
+                    self._killed_records.append((kind, label))
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if all(proc.poll() is not None for _, (proc, _, _) in snapshot):
+                break
+            time.sleep(0.05)
+        for pid, (proc, _, _) in snapshot:
+            if proc.poll() is None:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        return self.drain_killed_records()
+
+
 def _run_bounded(
-    argv: list[str], *, env: dict[str, str], timeout_s: float
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout_s: float,
+    tracker: SubprocessTracker | None = None,
+    kind: str = "read",
+    label: str = "",
 ) -> tuple[int, str, str, bool]:
+    if tracker is not None and tracker.is_fenced():
+        return -signal.SIGTERM, "", "subprocess fenced by cancellation", False
     proc = subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
@@ -127,6 +217,10 @@ def _run_bounded(
         shell=False,
         start_new_session=True,
     )
+    if tracker is not None:
+        if not tracker.register(proc, kind=kind, label=label):
+            stdout, stderr = proc.communicate()
+            return proc.returncode if proc.returncode is not None else -signal.SIGKILL, stdout or "", stderr or "subprocess killed by fence", False
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
         return proc.returncode or 0, stdout, stderr, False
@@ -137,6 +231,9 @@ def _run_bounded(
             pass
         stdout, stderr = proc.communicate()
         return -1, stdout or "", stderr or "command timed out", True
+    finally:
+        if tracker is not None:
+            tracker.unregister(proc.pid)
 
 
 def _route_from_headers(headers: Any) -> RouteRef | None:
@@ -164,8 +261,9 @@ def _route_from_headers(headers: Any) -> RouteRef | None:
 class LabDockerOps:
     """Real Compose-backed lab operations constrained to fixed namespace resources."""
 
-    def __init__(self, config: BrokerConfig) -> None:
+    def __init__(self, config: BrokerConfig, *, tracker: SubprocessTracker | None = None) -> None:
         self.config = config
+        self.tracker = tracker or SubprocessTracker()
         self._compose_base = [
             "docker",
             "compose",
@@ -235,6 +333,9 @@ class LabDockerOps:
             self._compose_base + ["up", "-d", "--no-deps", "--force-recreate", svc],
             env=self._docker_env(),
             timeout_s=self.config.docker_timeout_s,
+            tracker=self.tracker,
+            kind="mutation",
+            label=svc,
         )
         if timed_out or rc != 0:
             raise RuntimeError(f"compose recreate failed for {svc} (rc={rc}): {err.strip()}")
@@ -257,6 +358,9 @@ class LabDockerOps:
             self._compose_base + ["stop", "-t", "2", svc],
             env=self._docker_env(),
             timeout_s=self.config.docker_timeout_s,
+            tracker=self.tracker,
+            kind="mutation",
+            label=svc,
         )
         if timed_out or rc != 0:
             raise RuntimeError(f"compose stop failed for {svc} (rc={rc}): {err.strip()}")
@@ -461,6 +565,112 @@ class LabDockerOps:
                 expected_route.wire_bytes().decode("utf-8"),
             ]
         rc, out, err, timed_out = _run_bounded(
-            cmd, env=self._docker_env(), timeout_s=self.config.verify_timeout_s
+            cmd,
+            env=self._docker_env(),
+            timeout_s=self.config.verify_timeout_s,
+            tracker=self.tracker,
+            kind="verifier",
+            label=f"verifier-{subject}",
         )
         return rc, out if out.strip() else err, timed_out
+
+    def list_transient_verifiers(self) -> list[ContainerSnapshot]:
+        """Inspect one-off verifier containers in this namespace via Docker daemon."""
+        env = self._docker_env()
+        rc, out, err, timed_out = _run_bounded(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "-q",
+                "--filter",
+                f"label=com.docker.compose.project={self.config.namespace}",
+                "--filter",
+                "label=com.docker.compose.oneoff=True",
+            ],
+            env=env,
+            timeout_s=min(10.0, self.config.docker_timeout_s),
+        )
+        if timed_out or rc != 0:
+            raise RuntimeError(f"docker ps for transient verifiers failed: {err.strip()}")
+        cids = [line.strip() for line in out.splitlines() if line.strip()]
+        if not cids:
+            return []
+        rc2, out2, err2, timed_out2 = _run_bounded(
+            ["docker", "inspect", *cids],
+            env=env,
+            timeout_s=min(10.0, self.config.docker_timeout_s),
+        )
+        if timed_out2 or rc2 != 0:
+            raise RuntimeError(f"docker inspect transient verifiers failed: {err2.strip()}")
+        snaps: list[ContainerSnapshot] = []
+        for info in json.loads(out2):
+            labels = info.get("Config", {}).get("Labels", {}) or {}
+            svc = str(labels.get("com.docker.compose.service", ""))
+            if not svc.startswith("verifier-"):
+                continue
+            state = info.get("State", {}) or {}
+            snaps.append(
+                ContainerSnapshot(
+                    service=svc,
+                    container_id=info.get("Id"),
+                    running=bool(state.get("Running")),
+                    status=str(state.get("Status", "unknown")),
+                    started_at=state.get("StartedAt"),
+                    image_id=info.get("Image"),
+                    exit_code=state.get("ExitCode"),
+                )
+            )
+        return snaps
+
+    def cleanup_transient_verifiers(self) -> list[str]:
+        """Stop and remove ONLY transient one-off verifier containers in this namespace."""
+        removed: list[str] = []
+        env = self._docker_env()
+        for snap in self.list_transient_verifiers():
+            if not snap.container_id:
+                continue
+            rc, _, err, timed_out = _run_bounded(
+                ["docker", "rm", "-f", snap.container_id],
+                env=env,
+                timeout_s=min(10.0, self.config.docker_timeout_s),
+            )
+            if timed_out or rc != 0:
+                raise RuntimeError(f"failed removing transient verifier {snap.container_id}: {err.strip()}")
+            removed.append(snap.container_id)
+        return removed
+
+    def verify_daemon_quiescence(
+        self,
+        *,
+        active_slot: Slot | None,
+        expected_route: RouteRef | None,
+        killed_cli_ops: list[tuple[str, str]] | None = None,
+    ) -> tuple[bool, str]:
+        """Independently prove Docker daemon quiescence; never treat CLI kill alone as proof."""
+        try:
+            self.cleanup_transient_verifiers()
+            remaining = self.list_transient_verifiers()
+        except Exception as exc:
+            return False, f"daemon verifier inspection/cleanup failed: {exc}"
+        if any(s.running for s in remaining):
+            return False, "transient verifier container still running in Docker daemon"
+        if killed_cli_ops:
+            mut_killed = [lbl for kind, lbl in killed_cli_ops if kind == "mutation"]
+            if mut_killed:
+                return False, f"mutating Docker CLI killed ({','.join(mut_killed)}); daemon effect uncertain"
+        if active_slot is not None:
+            try:
+                app_snap = self.inspect_container(f"app-{active_slot.lower()}")
+            except Exception as exc:
+                return False, f"active slot inspect failed: {exc}"
+            if app_snap.status == "inspect_failed":
+                return False, "active slot container inspect failed"
+        if expected_route is not None:
+            file_route = self.read_route_file()
+            if file_route != expected_route:
+                return False, "route pointer disagrees with expected authoritative route"
+            probe = self.probe_gateway()
+            if probe.reachable and probe.route != expected_route:
+                return False, "gateway observed route disagrees with expected authoritative route"
+        return True, "daemon quiescent and active route confirmed"

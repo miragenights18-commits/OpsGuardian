@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 import difflib
 import json
@@ -211,19 +212,27 @@ def _db_max_slot_epoch(conn: sqlite3.Connection) -> int:
     return max_ep
 
 
-def reconcile_startup_state(
+def reconcile_incomplete_work_and_routes(
     conn: sqlite3.Connection,
-    config: BrokerConfig,
     lab: LabOperations,
     *,
     now: str | None = None,
-) -> ControlSnapshot:
-    """Reconcile journaled route changes, incomplete receipts, and actual route/container state."""
+    gate: threading.RLock | None = None,
+) -> list[str]:
+    """Reconcile pending routes, incomplete broker receipts, and operator ops without holding gate across I/O."""
     stamp = now or utc_now()
+    lock: Any = gate if gate is not None else nullcontext()
     broker_store = BrokerStore(conn)
     reader = StoreReader(conn)
-    ctrl = reader.get_control_snapshot()
-    db_route = ctrl.route
+
+    with lock:
+        ctrl = reader.get_control_snapshot()
+        db_route = ctrl.route
+        pending_rj = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM route_journal WHERE outcome_effect = 'pending'").fetchall()
+        ]
+
     file_route = lab.read_route_file()
     probe = lab.probe_gateway()
     unknown_reasons: list[str] = []
@@ -231,123 +240,177 @@ def reconcile_startup_state(
     if db_route is None or file_route is None:
         unknown_reasons.append("missing authoritative route state or pointer file")
 
-    pending_rj = conn.execute(
-        "SELECT * FROM route_journal WHERE outcome_effect = 'pending'"
-    ).fetchall()
-    for row in pending_rj:
-        action_id = row["action_id"]
-        before = RouteRef.from_wire(row["before_route_json"].encode("utf-8"))
-        if file_route is not None and probe.route == file_route:
-            if file_route == before:
+    with lock:
+        ctrl = reader.get_control_snapshot()
+        for row in pending_rj:
+            action_id = row["action_id"]
+            before = RouteRef.from_wire(row["before_route_json"].encode("utf-8"))
+            if file_route is not None and probe.route == file_route:
+                if file_route == before:
+                    broker_store.complete_route_change(
+                        action_id=action_id,
+                        outcome_effect="none",
+                        after_route=None,
+                        readback_route=probe.route,
+                        generation=ctrl.generation,
+                        now=stamp,
+                    )
+                elif file_route.route_epoch > before.route_epoch:
+                    broker_store.complete_route_change(
+                        action_id=action_id,
+                        outcome_effect="applied",
+                        after_route=file_route,
+                        readback_route=probe.route,
+                        generation=ctrl.generation,
+                        now=stamp,
+                    )
+                    unknown_reasons.append(f"pending route action {action_id} applied before restart")
+                else:
+                    unknown_reasons.append(f"non-monotonic route pointer on {action_id}")
+            else:
                 broker_store.complete_route_change(
                     action_id=action_id,
-                    outcome_effect="none",
-                    after_route=None,
-                    readback_route=probe.route,
-                    generation=ctrl.generation,
-                    now=stamp,
-                )
-            elif file_route.route_epoch > before.route_epoch:
-                broker_store.complete_route_change(
-                    action_id=action_id,
-                    outcome_effect="applied",
+                    outcome_effect="unknown",
                     after_route=file_route,
                     readback_route=probe.route,
                     generation=ctrl.generation,
                     now=stamp,
                 )
-                unknown_reasons.append(f"pending route action {action_id} applied before restart")
-            else:
-                unknown_reasons.append(f"non-monotonic route pointer on {action_id}")
-        else:
-            broker_store.complete_route_change(
-                action_id=action_id,
-                outcome_effect="unknown",
-                after_route=file_route,
-                readback_route=probe.route,
-                generation=ctrl.generation,
-                now=stamp,
-            )
-            unknown_reasons.append(f"unconfirmed pending route change {action_id}")
+                unknown_reasons.append(f"unconfirmed pending route change {action_id}")
 
-    refreshed_route = reader.get_control_snapshot().route
-    if refreshed_route is not None and file_route is not None and refreshed_route != file_route:
-        unknown_reasons.append("route_state disagrees with active route pointer file")
-    if file_route is not None and probe.reachable and probe.route != file_route:
-        unknown_reasons.append("gateway observed route disagrees with route pointer file")
+        refreshed_route = reader.get_control_snapshot().route
+        if refreshed_route is not None and file_route is not None and refreshed_route != file_route:
+            unknown_reasons.append("route_state disagrees with active route pointer file")
+        if file_route is not None and probe.reachable and probe.route != file_route:
+            unknown_reasons.append("gateway observed route disagrees with route pointer file")
+
+        incomplete_actions = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT br.action_id, a.envelope_json
+                FROM broker_receipts br
+                JOIN actions a ON a.action_id = br.action_id
+                WHERE br.phase IN ('ACCEPTED', 'RUNNING')
+                """
+            ).fetchall()
+        ]
+        for row in incomplete_actions:
+            env = ActionEnvelope.from_wire(row["envelope_json"].encode("utf-8"))
+            if env.operation.name.startswith("inspect_"):
+                rec = Receipt(
+                    action_id=env.action_id,
+                    phase="FINISHED",
+                    result=ToolResult(
+                        action_id=env.action_id,
+                        status="CANCELLED",
+                        completed_at=stamp,
+                        duration_ms=0,
+                        observed_route=file_route,
+                        evidence_ids=[],
+                        result_summary="read-only action interrupted",
+                        artifact_refs=[],
+                        effect="none",
+                    ),
+                )
+            else:
+                rec = Receipt(
+                    action_id=env.action_id,
+                    phase="UNKNOWN",
+                    result=ToolResult(
+                        action_id=env.action_id,
+                        status="UNKNOWN",
+                        completed_at=stamp,
+                        duration_ms=0,
+                        observed_route=file_route,
+                        evidence_ids=[],
+                        result_summary="mutating or verifying action interrupted before terminal receipt",
+                        artifact_refs=[],
+                        effect="unknown",
+                    ),
+                )
+                unknown_reasons.append(f"interrupted action {env.action_id} ({env.operation.name})")
+            broker_store.record_action_result(rec, env, now=stamp)
+
+        incomplete_ops = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM operator_operations WHERE phase IN ('ACCEPTED', 'RUNNING')"
+            ).fetchall()
+        ]
+        for row in incomplete_ops:
+            before = RouteRef.from_wire(row["expected_route_json"].encode("utf-8"))
+            broker_store.record_operator_receipt(
+                OperatorReceipt(
+                    operation_id=row["operation_id"],
+                    phase="UNKNOWN",
+                    result=OperatorResult(
+                        effect="unknown",
+                        status="UNKNOWN",
+                        generation=int(row["expected_generation"]),
+                        before=before,
+                        completed_at=stamp,
+                    ),
+                )
+            )
+            unknown_reasons.append(f"interrupted operator operation {row['operation_id']}")
+
+        has_prior_unknown_receipt = bool(
+            conn.execute(
+                "SELECT 1 FROM broker_receipts WHERE phase = 'UNKNOWN' LIMIT 1"
+            ).fetchone()
+            or conn.execute(
+                "SELECT 1 FROM route_journal WHERE outcome_effect = 'unknown' LIMIT 1"
+            ).fetchone()
+        )
+        if has_prior_unknown_receipt and not unknown_reasons:
+            unknown_reasons.append("existing UNKNOWN receipt or route journal requires reconciliation")
 
     if refreshed_route is not None:
         active_snap = lab.inspect_container(_service_app(refreshed_route.slot))
         if not active_snap.running:
             unknown_reasons.append(f"active container {_service_app(refreshed_route.slot)} not running")
 
-    incomplete_actions = conn.execute(
-        """
-        SELECT br.action_id, a.envelope_json
-        FROM broker_receipts br
-        JOIN actions a ON a.action_id = br.action_id
-        WHERE br.phase IN ('ACCEPTED', 'RUNNING')
-        """
-    ).fetchall()
-    for row in incomplete_actions:
-        env = ActionEnvelope.from_wire(row["envelope_json"].encode("utf-8"))
-        if env.operation.name.startswith("inspect_"):
-            effect: Literal["none", "unknown"] = "none"
-            phase: Literal["FINISHED", "UNKNOWN"] = "FINISHED"
-            status: Literal["CANCELLED", "UNKNOWN"] = "CANCELLED"
-            rec = Receipt(
-                action_id=env.action_id,
-                phase=phase,
-                result=ToolResult(
-                    action_id=env.action_id,
-                    status=status,
-                    completed_at=stamp,
-                    duration_ms=0,
-                    observed_route=file_route,
-                    evidence_ids=[],
-                    result_summary="read-only action interrupted across restart",
-                    artifact_refs=[],
-                    effect=effect,
-                ),
-            )
-        else:
-            rec = Receipt(
-                action_id=env.action_id,
-                phase="UNKNOWN",
-                result=ToolResult(
-                    action_id=env.action_id,
-                    status="UNKNOWN",
-                    completed_at=stamp,
-                    duration_ms=0,
-                    observed_route=file_route,
-                    evidence_ids=[],
-                    result_summary="mutating or verifying action interrupted before terminal receipt",
-                    artifact_refs=[],
-                    effect="unknown",
-                ),
-            )
-            unknown_reasons.append(f"interrupted action {env.action_id} ({env.operation.name})")
-        broker_store.record_action_result(rec, env, now=stamp)
+    return unknown_reasons
 
-    incomplete_ops = conn.execute(
-        "SELECT * FROM operator_operations WHERE phase IN ('ACCEPTED', 'RUNNING')"
-    ).fetchall()
-    for row in incomplete_ops:
-        before = RouteRef.from_wire(row["expected_route_json"].encode("utf-8"))
-        broker_store.record_operator_receipt(
-            OperatorReceipt(
-                operation_id=row["operation_id"],
-                phase="UNKNOWN",
-                result=OperatorResult(
-                    effect="unknown",
-                    status="UNKNOWN",
-                    generation=int(row["expected_generation"]),
-                    before=before,
-                    completed_at=stamp,
-                ),
-            )
+
+def reconcile_startup_state(
+    conn: sqlite3.Connection,
+    config: BrokerConfig,
+    lab: LabOperations,
+    *,
+    now: str | None = None,
+) -> ControlSnapshot:
+    """Reconcile journaled state, Docker/route reality, leases, and open incidents on startup (CONTRACTS §10.1)."""
+    del config
+    stamp = now or utc_now()
+    broker_store = BrokerStore(conn)
+    reader = StoreReader(conn)
+    unknown_reasons = reconcile_incomplete_work_and_routes(conn, lab, now=stamp)
+
+    ctrl = reader.get_control_snapshot()
+    if hasattr(lab, "verify_daemon_quiescence"):
+        quiescent, q_reason = lab.verify_daemon_quiescence(
+            active_slot=ctrl.route.slot if ctrl.route else None,
+            expected_route=ctrl.route,
         )
-        unknown_reasons.append(f"interrupted operator operation {row['operation_id']}")
+        if not quiescent:
+            unknown_reasons.append(q_reason)
+
+    # Expire any leftover worker lease across broker process restarts and fence RUNNING generation.
+    broker_store.expire_lease(target_id="orders-lab", fence_control=True, force=True, now=stamp)
+    latest_ctrl = reader.get_control_snapshot()
+
+    open_rows = conn.execute("SELECT id FROM incidents WHERE terminal_at IS NULL").fetchall()
+    acknowledged_stop = latest_ctrl.state in ("STOPPING", "STOPPED") and not unknown_reasons
+    for row in open_rows:
+        broker_store.terminalize_interrupted_incident(
+            incident_id=row["id"],
+            acknowledged_stop=acknowledged_stop,
+            unknown_or_unfinished_active=bool(unknown_reasons or latest_ctrl.state == "RECOVERY_REQUIRED"),
+            reason="startup reconciliation closed interrupted incident",
+            now=stamp,
+        )
 
     if unknown_reasons:
         return broker_store.mark_recovery_required(
@@ -355,6 +418,12 @@ def reconcile_startup_state(
         )
 
     latest_ctrl = reader.get_control_snapshot()
+    if latest_ctrl.state == "STOPPING":
+        return broker_store.ack_stop(
+            expected_generation=latest_ctrl.generation,
+            reason="startup verified quiescence and acknowledged STOP",
+            now=stamp,
+        )
     if latest_ctrl.state in ("RUNNING", "STOPPED") and not latest_ctrl.reconciled:
         return broker_store.mark_reconciled(expected_generation=latest_ctrl.generation, now=stamp)
     return latest_ctrl
@@ -785,6 +854,20 @@ class BrokerExecutor:
                 candidate=cand,
                 summary="candidate verification timed out",
             )
+        if rc < 0:
+            with self.gate:
+                post_ctrl = self.reader.get_control_snapshot()
+            if post_ctrl.state in ("STOPPING", "STOPPED"):
+                return _finished(
+                    env.action_id,
+                    started_at,
+                    started_mono,
+                    status="CANCELLED",
+                    error_code="CANCELLED",
+                    effect="none",
+                    candidate=cand,
+                    summary="candidate verification cancelled by STOP",
+                )
         try:
             parsed = validate_verifier_output(
                 out.encode("utf-8"),
@@ -1092,6 +1175,20 @@ class BrokerExecutor:
                 observed_route=expected_route,
                 summary="active verification timed out",
             )
+        if rc < 0:
+            with self.gate:
+                post_ctrl = self.reader.get_control_snapshot()
+            if post_ctrl.state in ("STOPPING", "STOPPED"):
+                return _finished(
+                    env.action_id,
+                    started_at,
+                    started_mono,
+                    status="CANCELLED",
+                    error_code="CANCELLED",
+                    effect="none",
+                    observed_route=expected_route,
+                    summary="active verification cancelled by STOP",
+                )
         try:
             parsed = validate_verifier_output(
                 out.encode("utf-8"),
@@ -1183,10 +1280,27 @@ class BrokerExecutor:
                 return _rejected(
                     env.action_id, started_at, started_mono, "ROUTE_CONFLICT", "route state mismatch on rollback"
                 )
-            prev_snap = self.lab.inspect_container(_service_app(prev_route.slot))
-            if not prev_snap.running:
+
+        prev_snap = self.lab.inspect_container(_service_app(prev_route.slot))
+        if not prev_snap.running:
+            return _rejected(
+                env.action_id, started_at, started_mono, "INVALID_STATE", f"previous slot {prev_route.slot} container missing/stopped"
+            )
+
+        with self.gate:
+            ctrl = self.reader.get_control_snapshot()
+            inc = self.reader.get_incident(env.incident_id)
+            if ctrl.state != "RUNNING" or ctrl.generation != env.generation:
                 return _rejected(
-                    env.action_id, started_at, started_mono, "INVALID_STATE", f"previous slot {prev_route.slot} container missing/stopped"
+                    env.action_id, started_at, started_mono, "INVALID_STATE", "rollback forbidden unless control RUNNING"
+                )
+            if inc.recovery_mode != "candidate":
+                return _rejected(
+                    env.action_id, started_at, started_mono, "INVALID_STATE", "rollback permitted only once in candidate mode"
+                )
+            if ctrl.route is None or ctrl.route != env.expected_route or ctrl.route.slot == prev_route.slot:
+                return _rejected(
+                    env.action_id, started_at, started_mono, "ROUTE_CONFLICT", "route state mismatch on rollback"
                 )
             before_route = ctrl.route
             prev_slot_epoch = max(prev_route.slot_epoch, before_route.slot_epoch, _db_max_slot_epoch(self.conn))
@@ -1397,15 +1511,17 @@ class BrokerExecutor:
         self, env: ActionEnvelope, started_at: str, started_mono: float
     ) -> Receipt:
         with self.gate:
+            ctrl_init = self.reader.get_control_snapshot()
+        file_route = self.lab.read_route_file()
+        probe = self.lab.probe_gateway()
+        observed_route = probe.route or file_route or ctrl_init.route
+        active_snap = (
+            self.lab.inspect_container(_service_app(observed_route.slot))
+            if observed_route is not None
+            else None
+        )
+        with self.gate:
             ctrl = self.reader.get_control_snapshot()
-            file_route = self.lab.read_route_file()
-            probe = self.lab.probe_gateway()
-            observed_route = probe.route or file_route or ctrl.route
-            active_snap = (
-                self.lab.inspect_container(_service_app(observed_route.slot))
-                if observed_route is not None
-                else None
-            )
             target_action_id = env.operation.arguments.action_id
             if target_action_id is not None:
                 row = self.conn.execute(

@@ -225,3 +225,54 @@ Append factual entries; never include credentials or raw sensitive logs. See AGE
     - `git diff --check && git diff --cached --check` and `.py`/`.sql` whitespace scan (`0`, `whitespace_ok`).
 - **Limitations / security & cost**: no live LLM, no `opsguardian-live` execution, no new packages, Trap Pack untouched (`G8`). `G0`–`G3` verified.
 - **Next**: implement `A06a` (minimum STOP supervisor, watchdog, and quiescence reconciliation before any live model mutations).
+
+
+### 2026-11-29T17:51:00Z — A06a implementation at acceptance gate
+
+- **Ticket / Status**: `A06a` — `IMPLEMENTED_UNVERIFIED` pending human acceptance.
+- **Branch / Base**: `main`, base `6af0c77889d237a2e86adbb5b9eb80aa9ecb7765` (G3 checkpoint); uncommitted workspace changes only (preserving `.env.example` and untouched `agentware-trap-pack/`).
+- **Changed & added files**:
+  - `runner/locks.py`: added non-blocking OS `fcntl.flock` wrappers (`AdvisoryFileLock`, `maintenance_lock`, `acquire_broker_locks`, `acquire_controller_locks`).
+  - `runner/lab_ops.py`: added `SubprocessTracker` (`SIGTERM` -> `SIGKILL` process-group termination), `list_transient_verifiers`, `cleanup_transient_verifiers`, and `verify_daemon_quiescence` (Docker daemon `verifier-*` cleanup/inspect + killed CLI mutation check + active container & route readback verification).
+  - `runner/supervisor.py`: added `BrokerSupervisor` (1s monotonic watchdog polling, immediate STOP wakeup cancellation, daemon quiescence verification, `ack_stop` vs `RECOVERY_REQUIRED` enforcement, lease expiry & safety deadline closure) and `ModelTaskCancellationBridge` (`S18` immediate task cancellation, stale generation discard, `UnknownUsage` retention).
+  - `runner/relay.py`: added independent `StopRelay` process/client holding only `stop_relay_token` and standalone CLI (`python -m runner.relay`).
+  - `runner/ipc/service.py`: added `on_stop_requested` wakeup callback, `_resolve_safety_mode` for post-budget safety reserve routing, `safety_deadline_at` (`+90s`) on lease acquisition, and safe post-executor receipt lookup when already finalized by watchdog/supervisor.
+  - `runner/executor.py`: extracted shared `reconcile_incomplete_work_and_routes`, extended `reconcile_startup_state` (`CONTRACTS §10.1`) to verify daemon quiescence on `STOPPING`, force-expire leftover leases, and close interrupted nonterminal incidents; classified `STOP`-cancelled verifier runs (`rc < 0` in `STOPPING`/`STOPPED`) as `CANCELLED`.
+  - `src/opsguardian/store/broker.py`: tightened `ack_stop` and `reset_control` against active `ACCEPTED`/`RUNNING` receipts and operator ops, kept `reset_control` blocked on `RECOVERY_REQUIRED`, added `expire_lease(..., force=...)` and `terminalize_interrupted_incident(...)`.
+  - `src/opsguardian/runner_client/client.py` & `__init__.py`: added and exported `observe_runner_health_and_control`.
+  - `scripts/run.py`: added `BrokerRuntime` and prebootstrapped schema/registry validator (`StartupValidationError`), holding advisory locks, reconciling startup state before UDS bind, and forbidding live model launch in A06a (`launch_model=True` -> `NotImplementedError`).
+  - `scripts/reset_lab.py`: added live operator `request_operator_reset` (`POST /v1/control/reset`) and offline `offline_reset_lab` under exclusive `maintenance.lock` with explicit `confirm_recovery_reset` guard, baseline slot staging, gateway convergence check, monotonic route/slot epochs, and append-only audit events (`RESET`).
+  - `tests/unit/runner/test_broker_unit_faults.py`: updated `test_crash_after_pointer_write_reconciles_to_unknown_and_fences_without_replay` to record `env_rec_stale` intent pre-crash and additionally assert post-restart incident closure blocks fresh controller intents (`InvalidStateError`) while preserving `409 STALE_GENERATION` and `reconcile` assertions.
+  - `tests/unit/runner/test_a06a_stop_and_watchdog.py` & `tests/integration/runner/test_a06a_stop_integration.py`: added A06a unit and real Docker/UDS integration suites.
+- **Acceptance coverage & commands / exit codes / counts**:
+  - Covered IDs: `S18–S25`, `S30`, `S32–S34`, `S39–S46`, `S50`, and ADR 0004 annex regressions (`test_unknown_reconciliation_preserves_original_and_fences`, `test_stop_races_close_without_false_ack`).
+  - Docker preflight (`BypassSandbox: true`): `test -S /var/run/docker.sock && docker info --format '{{.ServerVersion}}' && docker compose version && docker ps -a && docker network ls` (`0`, Docker `29.9.3`, Compose `v5.7.1`, empty before/after).
+  - `.venv/bin/python -m pytest tests/unit -v` (`0`, `115 passed in 19.05s`, zero warnings/skips).
+  - `.venv/bin/python -m pytest -s -v tests/integration/runner/test_a06a_stop_integration.py` (`BypassSandbox: true`, `0`, `1 passed in 46.14s`).
+  - `.venv/bin/python -m pytest -s -v tests/integration/runner/test_broker_g3_integration.py` (`BypassSandbox: true`, `0`, `1 passed in 70.60s`).
+  - `docker ps -a && docker network ls` (`BypassSandbox: true`, `0`, zero leftover containers or test networks).
+  - `.venv/bin/python -m opsguardian.domain.snapshot && sha256sum src/opsguardian/domain/schemas/domain-2.3.json` (`0`, `d727308aba8f112c81e82f5307585b88a66eccdd26f0e3c0b23c8e68744d563e`).
+  - `.venv/bin/python -m pip check` (`0`, `No broken requirements found.`).
+  - `git diff --check`, `git diff --cached --check`, and Python trailing-whitespace scan (`0`, `CLEAN`).
+- **Limitations & security/cost**:
+  - Partial G6 only: `A06a` implements supervisor/relay/watchdog/locks/quiescence/reset with deterministic `ModelTaskCancellationBridge` stubbing; full G6 (`A06b`), public API/UI (`A07a`), live LLM calls (`A04a`/`A04b`), and `opsguardian-live` execution remain unimplemented and unrun. Zero paid calls, zero new packages, `.env.example` and `agentware-trap-pack/` preserved untouched.
+- **Next**: Human acceptance review of A06a; after approval and checkpoint, proceed only when authorized to `A04a`.
+
+
+### 2026-11-29T18:05:00Z — A06a focused acceptance and minimum safety checkpoint
+
+- **Ticket / Status**: `A06a` — `VERIFIED` under operator conditional acceptance (**minimum safety gate only, not full G6**; `A06b` remains later). `G0`–`G3` verified on commit `6af0c77889d237a2e86adbb5b9eb80aa9ecb7765`.
+- **Branch / Base**: `main`, base `6af0c77889d237a2e86adbb5b9eb80aa9ecb7765`; scoped local checkpoint commit created across the 15 explicit reviewed A06a files (excluding `.env.example` and untouched `agentware-trap-pack/`).
+- **Focused A06a acceptance fixes**:
+  - `runner/lab_ops.py`, `runner/ipc/service.py`, `runner/supervisor.py`, `scripts/run.py`: added atomic `SubprocessTracker` STOP fence (`begin_fence`, `clear_fence`, `is_fenced`, kill-on-register if fenced) wired to `STOP`/`RESET`/startup control state while keeping `keep_fenced=False` on single-incident `RUNNING` lease expiry so subsequent `RUNNING` incidents can spawn tracked containers without manual `RESET`.
+  - `src/opsguardian/store/broker.py`, `runner/supervisor.py`: added `expected_lease_id`, `expected_incident_id`, and `expected_generation` guards to `BrokerStore.expire_lease` passed from `BrokerSupervisor.run_watchdog_once` so lease expiry never expires a successor lease; added concurrent `STOPPING` recheck inside `_verify_quiescence_and_close`.
+  - `runner/executor.py`: moved `lab.inspect_container`, `lab.read_route_file`, and `lab.probe_gateway` outside `with self.gate:` in `_op_rollback_slot` and `_op_reconcile` so slow external HTTP/Docker I/O cannot block `STOP` admission.
+  - `tests/unit/runner/test_a06a_stop_and_watchdog.py`: added `test_subprocess_tracker_fence_prevents_untracked_spawn_and_resets_only_on_operator_reset`, `test_expire_lease_identity_guard_never_expires_successor_lease`, and `test_stop_admission_unblocked_by_slow_reconcile_io`.
+- **Commands / exit codes / counts**:
+  - Docker preflight (`BypassSandbox: true`): `test -S /var/run/docker.sock && docker info --format '{{.ServerVersion}}' && docker compose version && docker ps -a && docker network ls` -> `0` (`29.9.3`, Compose `v5.7.1`, clean).
+  - `.venv/bin/python -m pytest tests/unit -q` -> `0`, `118 passed in 19.50s` (covering `S18–S25`, `S30`, `S32–S34`, `S39–S46`, `S50`, `test_stop_races_close_without_false_ack`, `test_unknown_reconciliation_preserves_original_and_fences`).
+  - `.venv/bin/python -m pytest -s -v tests/integration/runner/test_a06a_stop_integration.py` (`BypassSandbox: true`) -> `0`, `1 passed in 47.59s`.
+  - `.venv/bin/python -m pytest -s -v tests/integration/runner/test_broker_g3_integration.py` (`BypassSandbox: true`) -> `0`, `1 passed in 77.81s`.
+  - `docker ps -a && docker network ls` (`BypassSandbox: true`) -> `0`, empty.
+  - `.venv/bin/python -m opsguardian.domain.snapshot && sha256sum src/opsguardian/domain/schemas/domain-2.3.json` (`0`, `d727308aba8f112c81e82f5307585b88a66eccdd26f0e3c0b23c8e68744d563e`), `.venv/bin/python -m pip check` (`0`, clean), Python trailing-whitespace + `git diff --check` (`0`, `CLEAN`).
+- **Next**: implement `A04a` (automatic monitor and incident lifecycle before `A04b` model adapter).

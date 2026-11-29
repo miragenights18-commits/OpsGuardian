@@ -527,25 +527,6 @@ def test_crash_after_pointer_write_reconciles_to_unknown_and_fences_without_repl
                     route=init_route,
                 )
                 ctrl.record_action_intent(env_p, intended_effect="mutation")
-                with pytest.raises(RunnerProtocolError) as exc:
-                    worker.dispatch(env_p)
-                assert exc.value.status_code == 503
-
-        # Simulate process restart: reconcile_startup_state observes swapped pointer + pending journal.
-        snap = reconcile_startup_state(conn, cfg, lab)
-        assert snap.state == "RECOVERY_REQUIRED" and snap.reconciled is False
-        rec = StoreReader(conn).get_receipt(promo_id)
-        assert rec.phase == "UNKNOWN"
-
-        # Retrying same action or new mutation is blocked while fenced.
-        svc2 = BrokerProtocolService(conn, executor=BrokerExecutor(conn, cfg, lab))
-        sock2 = tmp_path / "run2" / "broker.sock"
-        with UdsBrokerServer(sock2, svc2, CREDS):
-            with RunnerClient(sock2, token=CREDS.worker_token) as worker2:
-                st_dup, r_dup = worker2.dispatch(env_p)
-                assert st_dup == 200 and r_dup.phase == "UNKNOWN"
-                # Retrying same action or new mutation is blocked while fenced.
-                # Dispatching reconcile under old generation=1 is rejected (409 STALE_GENERATION).
                 a_rec = str(uuid4())
                 env_rec_stale = _envelope(
                     a_rec,
@@ -556,9 +537,44 @@ def test_crash_after_pointer_write_reconciles_to_unknown_and_fences_without_repl
                     generation=1,
                 )
                 ctrl.record_action_intent(env_rec_stale, intended_effect="reconcile")
+                with pytest.raises(RunnerProtocolError) as exc:
+                    worker.dispatch(env_p)
+                assert exc.value.status_code == 503
+
+        # Simulate process restart: reconcile_startup_state observes swapped pointer + pending journal.
+        snap = reconcile_startup_state(conn, cfg, lab)
+        assert snap.state == "RECOVERY_REQUIRED" and snap.reconciled is False
+        rec = StoreReader(conn).get_receipt(promo_id)
+        assert rec.phase == "UNKNOWN"
+        # Startup reconciliation closed the interrupted incident and cleared stale lease.
+        closed_inc = StoreReader(conn).get_incident(inc_id)
+        assert closed_inc.state == "RECOVERY_REQUIRED" and closed_inc.terminal_at is not None
+        assert StoreReader(conn).get_lease("orders-lab") is None
+
+        # Retrying same action or new mutation is blocked while fenced.
+        svc2 = BrokerProtocolService(conn, executor=BrokerExecutor(conn, cfg, lab))
+        sock2 = tmp_path / "run2" / "broker.sock"
+        with UdsBrokerServer(sock2, svc2, CREDS):
+            with RunnerClient(sock2, token=CREDS.worker_token) as worker2:
+                st_dup, r_dup = worker2.dispatch(env_p)
+                assert st_dup == 200 and r_dup.phase == "UNKNOWN"
+                # Dispatching reconcile under old generation=1 is rejected (409 STALE_GENERATION).
                 with pytest.raises(RunnerProtocolError) as exc_rec_sg:
                     worker2.dispatch(env_rec_stale)
                 assert exc_rec_sg.value.status_code == 409 and exc_rec_sg.value.error.error.code == "STALE_GENERATION"
+                # Recording fresh controller intent on startup-closed incident is rejected.
+                with pytest.raises(InvalidStateError):
+                    ctrl.record_action_intent(
+                        _envelope(
+                            str(uuid4()),
+                            inc_id,
+                            lease.lease_id,
+                            {"name": "reconcile", "arguments": {"action_id": promo_id}},
+                            route=init_route,
+                            generation=snap.generation,
+                        ),
+                        intended_effect="reconcile",
+                    )
 
                 # Reconcile execution over broker executor records ACTION_RECONCILED ('applied') without replay.
                 env_rec = _envelope(

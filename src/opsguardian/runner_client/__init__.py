@@ -6,6 +6,7 @@ from .client import (
     RunnerClient,
     RunnerProtocolError,
     RunnerTransportError,
+    observe_runner_health_and_control,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "RunnerClient",
     "RunnerProtocolError",
     "RunnerTransportError",
+    "observe_runner_health_and_control",
 ]
