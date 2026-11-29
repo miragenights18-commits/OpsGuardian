@@ -997,7 +997,11 @@ def test_candidate_lifecycle_healthy_streak_guard_and_audit_sequence(tmp_path):
             now=T1,
         )
 
-        # Verify candidate and confirm candidate receipt cannot finalize RESOLVED.
+        # Verify candidate in VERIFYING_CANDIDATE and confirm candidate receipt cannot finalize RESOLVED.
+        inc = ctrl.transition_incident(
+            inc.id, "VERIFYING_CANDIDATE", expected_version=inc.version,
+            satisfied=frozenset({"candidate_prepared"}), candidate_id=cand.candidate_id, now=T2,
+        )
         env_ver = make_envelope(
             action_id=ID8,
             incident_id=inc.id,
@@ -1044,10 +1048,6 @@ def test_candidate_lifecycle_healthy_streak_guard_and_audit_sequence(tmp_path):
             ),
             env_ver,
             now=T2,
-        )
-        inc = ctrl.transition_incident(
-            inc.id, "VERIFYING_CANDIDATE", expected_version=inc.version,
-            satisfied=frozenset({"candidate_prepared"}), candidate_id=cand.candidate_id, now=T2,
         )
         inc = ctrl.transition_incident(
             inc.id, "PROMOTING", expected_version=inc.version,

@@ -1,6 +1,6 @@
 # Project state — v2.3.0
 
-Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b) and G2 (A02a + A02b) are VERIFIED; A03a is VERIFIED (partial G3). Next ticket is A03b.
+Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b), G2 (A02a + A02b), and G3 (A03a + A03b) are VERIFIED. Next ticket is A06a.
 
 ## A00 decisions and pending checks
 
@@ -16,8 +16,8 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A01b | VERIFIED | Conditional acceptance satisfied (G1 complete). 78 tests (66 domain, 12 store) passed on Python 3.12.16 / SQLite 3.46.1; scoped checkpoint created. |
 | A02a | VERIFIED | Conditional acceptance satisfied (partial G2 only). 84 tests (66 domain, 12 store, 6 lab) passed on Python 3.12.16; scoped checkpoint pending commit. |
 | A02b | VERIFIED | Conditional acceptance satisfied for G2. 86 unit tests and 1 symmetric real Docker G2 integration test (61.07s) passed on opsguardian-test; scoped checkpoint pending commit. |
-| A03a | VERIFIED | Conditional acceptance satisfied (partial G3 only). 96 unit tests (66 domain, 12 store, 8 lab, 3 policy/registry, 7 runner UDS) passed on Python 3.12.16; scoped checkpoint pending commit. |
-| A03b | NOT_STARTED | none |
+| A03a | VERIFIED | Conditional acceptance satisfied (partial G3 only). 96 unit tests (66 domain, 12 store, 8 lab, 3 policy/registry, 7 runner UDS) passed on Python 3.12.16; committed (`89d25c26a2f2ad8596010fc49337557b28e22023`). |
+| A03b | VERIFIED | Conditional acceptance satisfied for G3. 106 unit tests (15.18s) and 1 real Docker/UDS G3 integration test (70.85s) passed on Python 3.12.16 in `opsguardian-test`. |
 | A06a | NOT_STARTED | none |
 | A04a | NOT_STARTED | none |
 | A04b | NOT_STARTED | none |
@@ -28,7 +28,15 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: Local checkpoint of A03a, then A03b (broker execution, journal, and candidate lifecycle to complete G3).
+Next: Implement A06a (minimum STOP supervisor, relay/control fencing, lease watchdog, and quiescence reconciliation before any live model work).
+
+## A03b progress
+
+- 2026-11-28T18:07:48Z — A03b IN_PROGRESS on A03a checkpoint `89d25c26a2f2ad8596010fc49337557b28e22023`.
+- 2026-11-28T18:27:29Z — A03b IMPLEMENTED_UNVERIFIED pending human acceptance. Added `runner/config.py`, `runner/redact.py`, `runner/lab_ops.py`, `runner/executor.py`, `scripts/inject_fault.py`, `tests/unit/runner/test_broker_unit_faults.py`, and `tests/integration/runner/test_broker_g3_integration.py`, plus `runner/ipc/service.py` gate/lifecycle updates. 100 unit tests (12.13s) and 1 real Docker/UDS G3 integration test (60.70s) passed in `opsguardian-test`; G3 pending human acceptance.
+- 2026-11-29T17:01:00Z — A03b IN_PROGRESS for focused G3 acceptance audit and defect remediation (F03, F04, F08, F09, F14, S03–S05, S07, S10, S12–S15, S26, S31, S32, S42, S43, S45, S46, S49, ADR 0004 annex, ADR 0007).
+- 2026-11-29T17:10:00Z — A03b BLOCKED at real Docker G3 integration gate. Fixed broker admission state/decision/evidence/ADR-0007/rollback preconditions in `src/opsguardian/store/broker.py` and `src/opsguardian/store/controller.py`, nonblocking `anyio.to_thread.run_sync` dispatch in `runner/ipc/app.py`, read-only `_op_reconcile` and generation rechecks in `runner/executor.py`, registered `integration` marker in `pyproject.toml`, and added G3 unit/integration regressions (`test_release_retry_proof_cannot_release_successor`, forbidden state/unbound decision/honest F09-S31 rollback, lease expiry & stale generation, concurrent barrier-synchronized S32 races, 2s worker IPC heartbeat loop). 104/104 unit tests passed (14.07s); snapshot, `pip check`, and whitespace clean. Real Docker G3 integration could not run because `/var/run/docker.sock` and `/mnt/wsl/docker-desktop` are absent after WSL2 boot at `16:45Z`. No commit made; A06a not started.
+- 2026-11-29T17:21:00Z — A03b and G3 VERIFIED under operator conditional acceptance after Docker Desktop preflight (`29.9.3`, Compose `v5.7.1`, cached `opsguardian-lab-*:2.3.0` images), `StoreReader` gate serialization in `runner/ipc/service.py`, `crash_hooks`/finalize gate tightening in `runner/executor.py`, separate controller SQLite connection in `test_broker_g3_integration.py`, plus `test_concurrent_stop_not_blocked_by_long_dispatch_and_adr0007_negative_guards` and `test_adr0007_replacement_guards_and_foreign_decision_rejected`. 106/106 unit tests passed (15.18s) and real Docker G3 integration passed (70.85s, zero warnings, clean Docker teardown). Scoped local checkpoint pending commit before A06a.
 
 ## A03a progress
 

@@ -330,6 +330,61 @@ class ControllerStore:
             ),
         )
 
+    def _verify_rollback_evidence_in_tx(self, before: Incident) -> None:
+        if before.recovery_mode != "candidate":
+            raise InvalidStateError("rollback requires candidate recovery_mode")
+        prior_rb = self.conn.execute(
+            "SELECT 1 FROM route_journal WHERE incident_id = ? AND operation = 'rollback_slot' AND outcome_effect != 'none'",
+            (before.id,),
+        ).fetchone()
+        if prior_rb is not None:
+            raise InvalidStateError("second rollback forbidden")
+        promo = self.conn.execute(
+            """
+            SELECT rj.action_id, rj.after_route_json, br.phase, br.status
+            FROM route_journal rj
+            JOIN broker_receipts br ON br.action_id = rj.action_id
+            WHERE rj.incident_id = ? AND rj.operation = 'promote_candidate' AND rj.outcome_effect = 'applied'
+            ORDER BY rj.rowid DESC LIMIT 1
+            """,
+            (before.id,),
+        ).fetchone()
+        if promo is None or promo["after_route_json"] is None:
+            raise InvalidStateError("rollback requires an applied promote_candidate journal entry")
+        rs = self.conn.execute(
+            "SELECT route_json FROM route_state WHERE target_id = ?", (before.target_id,)
+        ).fetchone()
+        if rs is None or rs["route_json"] != promo["after_route_json"]:
+            raise InvalidStateError("rollback requires active route to match applied promotion")
+        promoted_route = RouteRef.from_wire(promo["after_route_json"].encode("utf-8"))
+        if before.state == "PROMOTING":
+            if not (promo["phase"] == "FINISHED" and promo["status"] == "FAILED"):
+                raise InvalidStateError(
+                    "PROMOTING -> ROLLING_BACK requires persisted post-promotion validation failure"
+                )
+            return
+        failed_ver = self.conn.execute(
+            """
+            SELECT vr.verification_id
+            FROM verification_receipts vr
+            JOIN broker_receipts br ON br.action_id = vr.action_id
+            WHERE vr.incident_id = ? AND vr.subject = 'active' AND vr.passed = 0
+              AND vr.generation = ? AND vr.route_epoch = ? AND vr.route_json = ?
+              AND br.phase = 'FINISHED'
+            LIMIT 1
+            """,
+            (
+                before.id,
+                before.generation,
+                promoted_route.route_epoch,
+                promo["after_route_json"],
+            ),
+        ).fetchone()
+        if failed_ver is None:
+            raise InvalidStateError(
+                "VERIFYING_ACTIVE -> ROLLING_BACK requires persisted failing active verification"
+            )
+
     def transition_incident(
         self,
         incident_id: str,
@@ -371,6 +426,8 @@ class ControllerStore:
                 promotion_retry=promotion_retry,
             ):
                 raise InvalidStateError(f"illegal transition {before.state} -> {target_state}")
+            if target_state == "ROLLING_BACK":
+                self._verify_rollback_evidence_in_tx(before)
 
             payload = before.model_dump(mode="json", exclude_unset=True)
             payload["state"] = target_state

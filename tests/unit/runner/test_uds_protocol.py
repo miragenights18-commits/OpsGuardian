@@ -646,3 +646,41 @@ def test_uds_extra_args_route_conflict_and_response_size_cap(tmp_path):
     finally:
         t.join(timeout=2)
         listener.close()
+
+
+def test_release_retry_proof_cannot_release_successor(tmp_path):
+    """ADR 0004 annex G3 regression: retrying lease release via proof never touches successor lease."""
+    conn, sock_path, srv, _ = _setup_uds(tmp_path)
+    try:
+        inc_id = _open_incident(conn)
+        with srv:
+            with RunnerClient(sock_path, token=CREDS.worker_token) as worker:
+                l1 = worker.acquire_lease(
+                    LeaseAcquireRequest(
+                        protocol_version="2.3", incident_id=inc_id, target_id="orders-lab", generation=1
+                    )
+                )
+                worker.release_lease(
+                    LeaseReleaseRequest(
+                        protocol_version="2.3", incident_id=inc_id, lease_id=l1.lease_id, generation=1
+                    )
+                )
+                l2 = worker.acquire_lease(
+                    LeaseAcquireRequest(
+                        protocol_version="2.3", incident_id=inc_id, target_id="orders-lab", generation=1
+                    )
+                )
+                # Retry release of l1 succeeds (204) via durable LEASE_RELEASED proof and keeps l2 intact.
+                worker.release_lease(
+                    LeaseReleaseRequest(
+                        protocol_version="2.3", incident_id=inc_id, lease_id=l1.lease_id, generation=1
+                    )
+                )
+                hb2 = worker.heartbeat_lease(
+                    LeaseHeartbeatRequest(
+                        protocol_version="2.3", incident_id=inc_id, lease_id=l2.lease_id, generation=1
+                    )
+                )
+                assert hb2.expires_at >= l2.expires_at
+    finally:
+        conn.close()

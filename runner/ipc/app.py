@@ -4,6 +4,7 @@ import re
 from typing import Any, get_args
 from uuid import uuid4
 
+import anyio
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -189,7 +190,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
         except Exception as exc:
             return _map_validation_error(exc, parsed=parsed)
         try:
-            status_code, body = service.dispatch(envelope)
+            status_code, body = await anyio.to_thread.run_sync(service.dispatch, envelope)
         except NotFoundError as exc:
             return _error_response(409, "INVALID_STATE", str(exc))
         return _json_response(status_code, body)
@@ -202,7 +203,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             _reject_get_body(request)
         except ValueError as exc:
             return _error_response(422, "INVALID_SCHEMA", str(exc))
-        return _json_response(200, service.get_receipt(action_id))
+        receipt = await anyio.to_thread.run_sync(service.get_receipt, action_id)
+        return _json_response(200, receipt)
 
     @app.get("/v1/control")
     async def get_control(request: Request) -> Response:
@@ -211,7 +213,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             _reject_get_body(request)
         except ValueError as exc:
             return _error_response(422, "INVALID_SCHEMA", str(exc))
-        return _json_response(200, service.get_control())
+        ctrl = await anyio.to_thread.run_sync(service.get_control)
+        return _json_response(200, ctrl)
 
     @app.post("/v1/control/stop")
     async def control_stop(request: Request) -> Response:
@@ -221,7 +224,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = StopRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        status_code, snap = service.stop(req)
+        status_code, snap = await anyio.to_thread.run_sync(service.stop, req)
         return _json_response(status_code, snap)
 
     @app.post("/v1/control/reset")
@@ -232,7 +235,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = ResetRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        return _json_response(200, service.reset(req))
+        snap = await anyio.to_thread.run_sync(service.reset, req)
+        return _json_response(200, snap)
 
     @app.post("/v1/control/rearm")
     async def control_rearm(request: Request) -> Response:
@@ -242,7 +246,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = RearmRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        return _json_response(200, service.rearm(req))
+        res = await anyio.to_thread.run_sync(service.rearm, req)
+        return _json_response(200, res)
 
     @app.post("/v1/lease/acquire")
     async def lease_acquire(request: Request) -> Response:
@@ -252,7 +257,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = LeaseAcquireRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        return _json_response(200, service.acquire_lease(req))
+        lease_res = await anyio.to_thread.run_sync(service.acquire_lease, req)
+        return _json_response(200, lease_res)
 
     @app.post("/v1/lease/heartbeat")
     async def lease_heartbeat(request: Request) -> Response:
@@ -262,7 +268,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = LeaseHeartbeatRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        return _json_response(200, service.heartbeat_lease(req))
+        hb_res = await anyio.to_thread.run_sync(service.heartbeat_lease, req)
+        return _json_response(200, hb_res)
 
     @app.post("/v1/lease/release")
     async def lease_release(request: Request) -> Response:
@@ -272,7 +279,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = LeaseReleaseRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        service.release_lease(req)
+        await anyio.to_thread.run_sync(service.release_lease, req)
         return Response(status_code=204)
 
     @app.post("/v1/incidents/{incident_id}/close")
@@ -284,7 +291,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = CloseRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        return _json_response(200, service.close_incident(incident_id, req))
+        inc_res = await anyio.to_thread.run_sync(service.close_incident, incident_id, req)
+        return _json_response(200, inc_res)
 
     @app.get("/v1/incidents/{incident_id}/closure")
     async def incident_closure(incident_id: str, request: Request) -> Response:
@@ -294,7 +302,8 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             _reject_get_body(request)
         except ValueError as exc:
             return _error_response(422, "INVALID_SCHEMA", str(exc))
-        return _json_response(200, service.get_closure(incident_id))
+        inc_res = await anyio.to_thread.run_sync(service.get_closure, incident_id)
+        return _json_response(200, inc_res)
 
     @app.post("/v1/operator/fault")
     async def operator_fault(request: Request) -> Response:
@@ -304,7 +313,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = FaultRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        status_code, body = service.operator_fault(req)
+        status_code, body = await anyio.to_thread.run_sync(service.operator_fault, req)
         return _json_response(status_code, body)
 
     @app.get("/v1/operator/receipts/{operation_id}")
@@ -315,6 +324,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             _reject_get_body(request)
         except ValueError as exc:
             return _error_response(422, "INVALID_SCHEMA", str(exc))
-        return _json_response(200, service.get_operator_receipt(operation_id))
+        op_rec = await anyio.to_thread.run_sync(service.get_operator_receipt, operation_id)
+        return _json_response(200, op_rec)
 
     return app

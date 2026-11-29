@@ -4,9 +4,13 @@ import json
 import sqlite3
 from uuid import uuid4
 
+from pydantic import TypeAdapter
+
+from opsguardian.domain.actions import ModelAction
 from opsguardian.domain.broker import (
     Acceptance,
     ActionEnvelope,
+    BrokerOperation,
     ControlSnapshot,
     OperatorIntent,
     OperatorReceipt,
@@ -49,6 +53,34 @@ from .errors import (
 _PROMOTE_RESERVE_MS = 180_000
 _PROMOTE_RESERVE_OPS = 4
 _BROKER_EXEMPT_OPS = frozenset({"reconcile", "finalize_resolution"})
+_SAFETY_ALLOWED_OPS = frozenset({"discard_candidate", "reconcile", "rollback_slot", "verify_active"})
+_MODEL_ACTION_ADAPTER = TypeAdapter(ModelAction)
+
+
+def _model_action_matches_operation(model_action: ModelAction, operation: BrokerOperation) -> bool:
+    name = model_action.name
+    op_name = operation.name
+    m_args = model_action.arguments.model_dump(mode="json", exclude_unset=True)
+    o_args = operation.arguments.model_dump(mode="json", exclude_unset=True)
+    direct = {
+        "get_health": "inspect_health",
+        "get_logs": "inspect_logs",
+        "get_revision": "inspect_revision",
+        "get_recent_diff": "inspect_diff",
+        "probe_dependency": "inspect_dependency",
+        "read_source": "inspect_source",
+        "restart_dependency": "restart_dependency",
+    }
+    if name in direct:
+        return op_name == direct[name] and m_args == o_args
+    if name == "stage_config":
+        return (
+            op_name == "create_candidate"
+            and o_args.get("strategy") == ({"kind": "config"} | m_args)
+        )
+    if name == "stage_known_good":
+        return op_name == "create_candidate" and o_args.get("strategy") == {"kind": "known_good"}
+    return False
 
 
 class BrokerStore:
@@ -516,11 +548,390 @@ class BrokerStore:
                 return
             raise LeaseLostError("lease missing without matching release proof")
 
+    def _validate_decision_binding_in_tx(
+        self,
+        envelope: ActionEnvelope,
+        current_route: RouteRef,
+        *,
+        require_current_route_evidence: bool,
+    ) -> list[str]:
+        if envelope.decision_id is None:
+            raise InvalidStateError(f"{envelope.operation.name} requires a bound decision_id")
+        dec_row = self.conn.execute(
+            "SELECT * FROM decisions WHERE decision_id = ? AND incident_id = ?",
+            (envelope.decision_id, envelope.incident_id),
+        ).fetchone()
+        if dec_row is None:
+            raise InvalidStateError("bound decision record missing for incident")
+        model_action = _MODEL_ACTION_ADAPTER.validate_json(dec_row["action_json"])
+        if not _model_action_matches_operation(model_action, envelope.operation):
+            raise InvalidStateError("envelope operation does not match bound decision action")
+        evidence_ids = json.loads(dec_row["evidence_ids_json"])
+        if not isinstance(evidence_ids, list) or not evidence_ids:
+            raise InvalidStateError("bound decision must cite incident evidence")
+        placeholders = ",".join("?" for _ in evidence_ids)
+        ev_rows = self.conn.execute(
+            f"SELECT id, route_json FROM evidence WHERE incident_id = ? AND id IN ({placeholders})",
+            (envelope.incident_id, *evidence_ids),
+        ).fetchall()
+        if len(ev_rows) != len(set(evidence_ids)):
+            raise InvalidStateError("bound decision references missing or foreign evidence")
+        if require_current_route_evidence:
+            has_current_route = any(
+                row["route_json"] is not None
+                and RouteRef.from_wire(row["route_json"].encode("utf-8")) == current_route
+                for row in ev_rows
+            )
+            if not has_current_route:
+                raise InvalidStateError("mutation decision lacks evidence for current active route")
+        return [str(eid) for eid in evidence_ids]
+
+    def _validate_operation_admission_in_tx(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        ctrl: sqlite3.Row,
+        incident: Incident,
+        current_route: RouteRef,
+        safety: bool,
+        now_ms: int,
+        expected_suite_sha256: str | None,
+    ) -> None:
+        op = envelope.operation.name
+        args = envelope.operation.arguments
+
+        if op.startswith("inspect_"):
+            if incident.state != "INVESTIGATING":
+                raise InvalidStateError(f"{op} requires incident state INVESTIGATING")
+            self._validate_decision_binding_in_tx(
+                envelope, current_route, require_current_route_evidence=False
+            )
+            return
+
+        if op == "create_candidate":
+            if incident.state != "EXECUTING" or incident.recovery_mode == "rollback":
+                raise InvalidStateError("create_candidate requires EXECUTING without rollback mode")
+            if incident.candidate_id is not None:
+                raise InvalidStateError("incident already references an active candidate")
+            active_cand = self.conn.execute(
+                "SELECT candidate_id FROM candidates WHERE incident_id = ? AND lifecycle_state = 'ACTIVE'",
+                (incident.id,),
+            ).fetchone()
+            if active_cand is not None:
+                raise InvalidStateError("active candidate already exists for incident")
+            admitted_attempts = self.conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM broker_receipts br
+                JOIN actions a ON a.action_id = br.action_id
+                WHERE br.incident_id = ? AND a.operation IN ('create_candidate', 'restart_dependency')
+                """,
+                (incident.id,),
+            ).fetchone()["cnt"]
+            if incident.attempt_count < 1 or incident.attempt_count > 3 or int(admitted_attempts) >= 3:
+                raise BudgetExceededError("attempt_count budget exhausted or uncharged")
+            evidence_ids = self._validate_decision_binding_in_tx(
+                envelope, current_route, require_current_route_evidence=True
+            )
+            prior_promos = self.conn.execute(
+                """
+                SELECT action_id, outcome_effect, updated_at
+                FROM route_journal
+                WHERE incident_id = ? AND operation = 'promote_candidate'
+                ORDER BY rowid DESC
+                """,
+                (incident.id,),
+            ).fetchall()
+            if prior_promos:
+                if any(row["outcome_effect"] != "none" for row in prior_promos):
+                    raise InvalidStateError(
+                        "ADR 0007 forbids new candidate after applied/unknown/pending promotion"
+                    )
+                discarded = self.conn.execute(
+                    "SELECT 1 FROM candidates WHERE incident_id = ? AND lifecycle_state = 'DISCARDED' LIMIT 1",
+                    (incident.id,),
+                ).fetchone()
+                if discarded is None:
+                    raise InvalidStateError("ADR 0007 requires confirmed candidate discard before replacement")
+                latest_promo = prior_promos[0]
+                promo_seq_row = self.conn.execute(
+                    "SELECT MAX(sequence) AS seq FROM audit_events WHERE incident_id = ? AND action_id = ?",
+                    (incident.id, latest_promo["action_id"]),
+                ).fetchone()
+                promo_seq = int(promo_seq_row["seq"]) if promo_seq_row and promo_seq_row["seq"] is not None else 0
+                ev_added = self.conn.execute(
+                    """
+                    SELECT sequence, evidence_ids_json
+                    FROM audit_events
+                    WHERE incident_id = ? AND event_type = 'EVIDENCE_ADDED' AND sequence > ?
+                    """,
+                    (incident.id, promo_seq),
+                ).fetchall()
+                fresh_ids: set[str] = set()
+                for ev_row in ev_added:
+                    fresh_ids.update(json.loads(ev_row["evidence_ids_json"]))
+                if not any(eid in fresh_ids for eid in evidence_ids):
+                    raise InvalidStateError("ADR 0007 requires fresh progress evidence after failed promotion")
+            return
+
+        if op == "verify_candidate":
+            if incident.state != "VERIFYING_CANDIDATE":
+                raise InvalidStateError("verify_candidate requires VERIFYING_CANDIDATE state")
+            cand_row = self.conn.execute(
+                """
+                SELECT record_json FROM candidates
+                WHERE candidate_id = ? AND incident_id = ? AND lifecycle_state = 'ACTIVE'
+                """,
+                (args.candidate_id, incident.id),
+            ).fetchone()
+            if cand_row is None or incident.candidate_id != args.candidate_id:
+                raise InvalidStateError("requested candidate is not the incident's active candidate")
+            cand = CandidateRef.from_wire(cand_row["record_json"].encode("utf-8"))
+            if cand.slot == current_route.slot or cand.base_route != current_route:
+                raise RouteConflictError("candidate slot or base_route conflicts with active route")
+            if cand.created_generation != envelope.generation:
+                raise StaleGenerationError("candidate created under stale generation")
+            return
+
+        if op == "discard_candidate":
+            if not safety:
+                if incident.state not in ("VERIFYING_CANDIDATE", "INVESTIGATING", "PLANNING", "PROMOTING"):
+                    raise InvalidStateError(f"discard_candidate forbidden in state {incident.state}")
+                if incident.state == "PROMOTING":
+                    bad_promo = self.conn.execute(
+                        """
+                        SELECT 1 FROM route_journal
+                        WHERE incident_id = ? AND operation = 'promote_candidate' AND outcome_effect != 'none'
+                        LIMIT 1
+                        """,
+                        (incident.id,),
+                    ).fetchone()
+                    if bad_promo is not None:
+                        raise InvalidStateError("cannot discard candidate after applied/unknown promotion")
+            cand_row = self.conn.execute(
+                """
+                SELECT record_json FROM candidates
+                WHERE candidate_id = ? AND incident_id = ? AND lifecycle_state = 'ACTIVE'
+                """,
+                (args.candidate_id, incident.id),
+            ).fetchone()
+            if cand_row is None:
+                raise InvalidStateError("active candidate not found for discard")
+            cand = CandidateRef.from_wire(cand_row["record_json"].encode("utf-8"))
+            if cand.slot == current_route.slot:
+                raise RouteConflictError("cannot discard active route slot")
+            return
+
+        if op == "promote_candidate":
+            if incident.state != "PROMOTING" or incident.recovery_mode == "rollback":
+                raise InvalidStateError("promote_candidate requires PROMOTING without rollback mode")
+            cand_row = self.conn.execute(
+                """
+                SELECT record_json FROM candidates
+                WHERE candidate_id = ? AND incident_id = ? AND lifecycle_state = 'ACTIVE'
+                """,
+                (args.candidate_id, incident.id),
+            ).fetchone()
+            if cand_row is None or incident.candidate_id != args.candidate_id:
+                raise InvalidStateError("requested candidate is not active")
+            cand = CandidateRef.from_wire(cand_row["record_json"].encode("utf-8"))
+            if cand.slot == current_route.slot or cand.base_route != current_route:
+                raise RouteConflictError("candidate slot/base_route conflicts with current route")
+            v_row = self.conn.execute(
+                """
+                SELECT vr.record_json, br.phase, br.status, br.effect
+                FROM verification_receipts vr
+                JOIN broker_receipts br ON br.action_id = vr.action_id
+                WHERE vr.verification_id = ?
+                """,
+                (args.verification_id,),
+            ).fetchone()
+            if v_row is None:
+                raise StaleReceiptError("candidate verification receipt not found")
+            if v_row["phase"] != "FINISHED" or v_row["status"] != "OK" or v_row["effect"] != "none":
+                raise StaleReceiptError("candidate verification parent action is not FINISHED OK/none")
+            ver = VerificationReceipt.from_wire(v_row["record_json"].encode("utf-8"))
+            age_ms = now_ms - parse_utc_ms(ver.completed_at)
+            if (
+                not ver.passed
+                or ver.subject != "candidate"
+                or ver.candidate_id != cand.candidate_id
+                or ver.incident_id != incident.id
+                or ver.generation != envelope.generation
+                or ver.revision_id != cand.artifact.revision_id
+                or ver.slot_epoch != cand.slot_epoch
+                or (expected_suite_sha256 is not None and ver.suite_sha256 != expected_suite_sha256)
+                or age_ms < 0
+                or age_ms > 60_000
+            ):
+                raise StaleReceiptError("candidate verification receipt failed, stale, or mismatched")
+            return
+
+        if op == "verify_active":
+            if incident.state != "VERIFYING_ACTIVE":
+                raise InvalidStateError("verify_active requires VERIFYING_ACTIVE state")
+            return
+
+        if op == "rollback_slot":
+            if ctrl["state"] != "RUNNING":
+                raise InvalidStateError("rollback_slot forbidden unless control state RUNNING")
+            if incident.state != "ROLLING_BACK" or incident.recovery_mode != "candidate":
+                raise InvalidStateError("rollback_slot requires ROLLING_BACK in candidate mode")
+            prior_rb = self.conn.execute(
+                """
+                SELECT 1 FROM route_journal
+                WHERE incident_id = ? AND operation = 'rollback_slot' AND outcome_effect != 'none'
+                LIMIT 1
+                """,
+                (incident.id,),
+            ).fetchone()
+            if prior_rb is not None:
+                raise InvalidStateError("second rollback forbidden")
+            rj = self.conn.execute(
+                """
+                SELECT rj.before_route_json, rj.after_route_json, br.phase, br.status
+                FROM route_journal rj
+                JOIN broker_receipts br ON br.action_id = rj.action_id
+                WHERE rj.action_id = ? AND rj.incident_id = ?
+                  AND rj.operation = 'promote_candidate' AND rj.outcome_effect = 'applied'
+                """,
+                (args.promotion_action_id, incident.id),
+            ).fetchone()
+            if rj is None or rj["after_route_json"] is None:
+                raise InvalidStateError("applied promotion journal entry not found")
+            prev_route = RouteRef.from_wire(rj["before_route_json"].encode("utf-8"))
+            after_route = RouteRef.from_wire(rj["after_route_json"].encode("utf-8"))
+            if after_route != current_route or prev_route.slot == current_route.slot:
+                raise RouteConflictError("rollback base or active route mismatch")
+            failed_active_ver = self.conn.execute(
+                """
+                SELECT vr.verification_id
+                FROM verification_receipts vr
+                JOIN broker_receipts br ON br.action_id = vr.action_id
+                WHERE vr.incident_id = ? AND vr.subject = 'active' AND vr.passed = 0
+                  AND vr.generation = ? AND vr.route_epoch = ? AND vr.route_json = ?
+                  AND br.phase = 'FINISHED'
+                LIMIT 1
+                """,
+                (
+                    incident.id,
+                    envelope.generation,
+                    current_route.route_epoch,
+                    current_route.wire_bytes().decode("utf-8"),
+                ),
+            ).fetchone()
+            post_promo_failed = rj["phase"] == "FINISHED" and rj["status"] == "FAILED"
+            if failed_active_ver is None and not post_promo_failed:
+                raise InvalidStateError(
+                    "rollback_slot requires persisted failed active verification or post-promotion validation failure"
+                )
+            return
+
+        if op == "restart_dependency":
+            if incident.state != "EXECUTING" or incident.recovery_mode == "rollback":
+                raise InvalidStateError("restart_dependency requires EXECUTING without rollback mode")
+            admitted_attempts = self.conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM broker_receipts br
+                JOIN actions a ON a.action_id = br.action_id
+                WHERE br.incident_id = ? AND a.operation IN ('create_candidate', 'restart_dependency')
+                """,
+                (incident.id,),
+            ).fetchone()["cnt"]
+            if incident.attempt_count < 1 or incident.attempt_count > 3 or int(admitted_attempts) >= 3:
+                raise BudgetExceededError("attempt_count budget exhausted or uncharged")
+            self._validate_decision_binding_in_tx(
+                envelope, current_route, require_current_route_evidence=True
+            )
+            dep_ev = self.conn.execute(
+                """
+                SELECT route_json FROM evidence
+                WHERE incident_id = ? AND kind = 'dependency_probe'
+                  AND source_id IN ('broker', 'gateway', 'monitor')
+                """,
+                (incident.id,),
+            ).fetchall()
+            ev_down = any(
+                row["route_json"] is not None
+                and RouteRef.from_wire(row["route_json"].encode("utf-8")) == current_route
+                for row in dep_ev
+            )
+            dep_receipt_rows = self.conn.execute(
+                """
+                SELECT br.result_json
+                FROM broker_receipts br
+                JOIN actions a ON a.action_id = br.action_id
+                WHERE br.incident_id = ? AND a.operation = 'inspect_dependency'
+                  AND br.phase = 'FINISHED' AND br.status = 'OK'
+                """,
+                (incident.id,),
+            ).fetchall()
+            receipt_down = False
+            for rrow in dep_receipt_rows:
+                if rrow["result_json"] is None:
+                    continue
+                res_obj = json.loads(rrow["result_json"])
+                obs = res_obj.get("observed_route")
+                summary = str(res_obj.get("result_summary", ""))
+                if (
+                    obs is not None
+                    and RouteRef.model_validate(obs) == current_route
+                    and ("running=False" in summary or "gateway_ready=False" in summary)
+                ):
+                    receipt_down = True
+                    break
+            if not ev_down and not receipt_down:
+                raise InvalidStateError(
+                    "restart_dependency requires persisted independent probe confirming dependency down"
+                )
+            return
+
+        if op == "reconcile":
+            return
+
+        if op == "finalize_resolution":
+            if ctrl["state"] != "RUNNING" or incident.state != "VERIFYING_ACTIVE":
+                raise InvalidStateError("finalize_resolution requires RUNNING and VERIFYING_ACTIVE")
+            if incident.version != args.expected_incident_version:
+                raise ConflictError("incident version CAS mismatch on finalize_resolution")
+            if incident.recovery_mode is None or RESOLUTION_OUTCOMES[incident.recovery_mode] != args.outcome:
+                raise ConflictError("outcome does not match incident recovery_mode")
+            v_row = self.conn.execute(
+                """
+                SELECT vr.record_json, br.phase, br.status, br.effect
+                FROM verification_receipts vr
+                JOIN broker_receipts br ON br.action_id = vr.action_id
+                WHERE vr.verification_id = ?
+                """,
+                (args.verification_id,),
+            ).fetchone()
+            if v_row is None:
+                raise StaleReceiptError("active verification receipt not found")
+            if v_row["phase"] != "FINISHED" or v_row["status"] != "OK" or v_row["effect"] != "none":
+                raise StaleReceiptError("parent verifier action is not FINISHED OK/none")
+            ver = VerificationReceipt.from_wire(v_row["record_json"].encode("utf-8"))
+            age_ms = now_ms - parse_utc_ms(ver.completed_at)
+            if (
+                not ver.passed
+                or ver.subject != "active"
+                or ver.incident_id != incident.id
+                or ver.generation != envelope.generation
+                or ver.route != current_route
+                or ver.route_epoch != current_route.route_epoch
+                or (expected_suite_sha256 is not None and ver.suite_sha256 != expected_suite_sha256)
+                or age_ms < 0
+                or age_ms > 60_000
+            ):
+                raise StaleReceiptError("active verification receipt failed, stale, or route/epoch mismatched")
+            return
+
     def admit_action(
         self,
         envelope: ActionEnvelope,
         *,
         safety: bool = False,
+        expected_suite_sha256: str | None = None,
         now: str | None = None,
     ) -> tuple[Acceptance | Receipt, bool]:
         """Admit a typed ActionEnvelope under broker lease, generation, route, and budget gates."""
@@ -533,6 +944,11 @@ class BrokerStore:
                 raise NotFoundError(f"controller intent not recorded for action: {envelope.action_id}")
             if action_row["intent_sha256"] != envelope.intent_sha256:
                 raise IntentConflictError("action_id digest disagrees with persisted intent")
+            if (
+                action_row["incident_id"] != envelope.incident_id
+                or action_row["operation"] != envelope.operation.name
+            ):
+                raise IntentConflictError("action_id binding disagrees with persisted intent")
 
             receipt_row = self.conn.execute(
                 "SELECT * FROM broker_receipts WHERE action_id = ?", (envelope.action_id,)
@@ -552,8 +968,15 @@ class BrokerStore:
                 raise InvalidStateError("control_state missing")
             if int(ctrl["generation"]) != envelope.generation:
                 raise StaleGenerationError("envelope generation mismatch")
-            if not safety and ctrl["state"] != "RUNNING":
-                raise InvalidStateError(f"cannot admit normal action in control state {ctrl['state']}")
+            if safety:
+                if ctrl["state"] not in ("RUNNING", "STOPPING"):
+                    raise InvalidStateError(f"cannot admit safety action in control state {ctrl['state']}")
+                if envelope.operation.name not in _SAFETY_ALLOWED_OPS:
+                    raise InvalidStateError(f"{envelope.operation.name} is not permitted under safety reserve")
+            elif ctrl["state"] != "RUNNING" or not bool(ctrl["reconciled"]):
+                raise InvalidStateError(
+                    f"cannot admit normal action in control state {ctrl['state']} (reconciled={ctrl['reconciled']})"
+                )
 
             lease = self.conn.execute(
                 "SELECT * FROM leases WHERE incident_id = ? AND lease_id = ? AND generation = ?",
@@ -570,6 +993,12 @@ class BrokerStore:
             incident = hydrate_incident(inc_row)
             if incident.terminal_at is not None:
                 raise InvalidStateError("incident is already terminal")
+            if incident.target_id != envelope.target_id:
+                raise InvalidStateError("envelope target_id disagrees with incident")
+            if incident.generation != envelope.generation:
+                raise StaleGenerationError("envelope generation disagrees with incident")
+            if safety and envelope.operation.name == "verify_active" and incident.recovery_mode != "rollback":
+                raise InvalidStateError("safety verify_active allowed only in rollback recovery_mode")
 
             route_row = self.conn.execute(
                 "SELECT route_json, pending_operation FROM route_state WHERE target_id = ?",
@@ -612,6 +1041,16 @@ class BrokerStore:
                     if now_ms >= deadline_ms:
                         raise DeadlineError("normal incident deadline exceeded")
                     normal_ops += 1
+
+            self._validate_operation_admission_in_tx(
+                envelope,
+                ctrl=ctrl,
+                incident=incident,
+                current_route=current_route,
+                safety=safety,
+                now_ms=now_ms,
+                expected_suite_sha256=expected_suite_sha256,
+            )
 
             self.conn.execute(
                 """

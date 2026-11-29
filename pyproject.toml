@@ -43,3 +43,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit/domain"]
+markers = [
+    "integration: real Docker / UDS integration tests",
+]

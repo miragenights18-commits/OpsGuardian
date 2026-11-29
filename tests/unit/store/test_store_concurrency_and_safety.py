@@ -317,6 +317,21 @@ def test_duplicate_intent_lease_release_proof_suppression_rearm_and_restart(tmp_
         lease1 = broker.acquire_lease(
             incident_id=inc.id, target_id="orders-lab", generation=1, expires_at=T_LEASE, now=T1
         )
+        inc = ctrl.transition_incident(
+            inc.id,
+            "INVESTIGATING",
+            expected_version=inc.version,
+            satisfied=frozenset({"durable_trigger_and_lease"}),
+            now=T1,
+        )
+        inc = ctrl.transition_incident(
+            inc.id,
+            "VERIFYING_ACTIVE",
+            expected_version=inc.version,
+            satisfied=frozenset({"monitor_indicates_self_recovery"}),
+            recovery_mode="self",
+            now=T1,
+        )
 
         # Duplicate action_id: same digest returns acceptance, different digest raises IntentConflictError.
         op = {"name": "verify_active", "arguments": {}}
@@ -389,7 +404,7 @@ def test_duplicate_intent_lease_release_proof_suppression_rearm_and_restart(tmp_
         # Close incident, verify suppression blocks immediate reopening, then test release retry vs successor lease.
         closed = broker.close_incident(
             incident_id=inc.id,
-            expected_incident_version=0,
+            expected_incident_version=inc.version,
             generation=1,
             terminal_state="ESCALATED",
             outcome="escalated",
@@ -487,7 +502,157 @@ def test_route_journal_monotonic_epochs_and_release_proof_does_not_touch_success
         broker.release_lease(incident_id=inc.id, lease_id=lease_a.lease_id, generation=1, now=T1)
         assert reader.get_lease("orders-lab").lease_id == lease_b.lease_id
 
-        # Route journal + monotonic route_epoch enforcement.
+        # Route journal + monotonic route_epoch enforcement (with valid candidate & PROMOTING state).
+        from typing import get_args
+        from opsguardian.domain.context import Decision
+        from opsguardian.domain.records import AssertionId, VerificationReceipt
+
+        inc = ctrl.transition_incident(
+            inc.id,
+            "INVESTIGATING",
+            expected_version=inc.version,
+            satisfied=frozenset({"durable_trigger_and_lease"}),
+            now=T1,
+        )
+        dec = Decision(
+            decision_id=ID6,
+            incident_id=inc.id,
+            model_id="test-model",
+            prompt_version="1",
+            hypothesis="fix config",
+            evidence_ids=[inc.trigger_evidence_id],
+            uncertainty="low",
+            action={"name": "stage_known_good", "arguments": {}},
+            expected_result="candidate passes",
+            created_at=T1,
+            duration_ms=5,
+        )
+        ctrl.record_decision(dec, reservation_id=ID1)
+        inc = ctrl.transition_incident(
+            inc.id,
+            "PLANNING",
+            expected_version=inc.version,
+            satisfied=frozenset({"valid_mutation_with_evidence"}),
+            now=T1,
+        )
+        inc = ctrl.transition_incident(
+            inc.id,
+            "EXECUTING",
+            expected_version=inc.version,
+            satisfied=frozenset({"policy_intent_and_lease"}),
+            recovery_mode="candidate",
+            now=T1,
+        )
+        cand = CandidateRef(
+            candidate_id=ID7,
+            incident_id=inc.id,
+            slot="B",
+            artifact=ArtifactRef(
+                revision_id=REV_ID,
+                source_sha256=SRC_SHA,
+                config_sha256=CFG_SHA,
+                runtime_digest=RUNTIME_DIGEST,
+                registry_id="orders-lab-baseline",
+            ),
+            slot_epoch=1,
+            created_generation=1,
+            base_route=ROUTE_A1,
+            created_at=T1,
+        )
+        env_c_payload = {
+            "protocol_version": "2.3",
+            "action_id": "00000000-0000-4000-8000-000000000501",
+            "incident_id": inc.id,
+            "target_id": "orders-lab",
+            "lease_id": lease_b.lease_id,
+            "generation": 1,
+            "expected_route": ROUTE_A1.model_dump(mode="json"),
+            "deadline_at": T_DEADLINE,
+            "policy_version": "1",
+            "decision_id": dec.decision_id,
+            "operation": {"name": "create_candidate", "arguments": {"strategy": {"kind": "known_good"}}},
+        }
+        env_c = ActionEnvelope.model_validate(env_c_payload | {"intent_sha256": canonical_sha256(env_c_payload)})
+        ctrl.record_action_intent(env_c, intended_effect="mutation", charge_attempt=True, now=T1)
+        broker.admit_action(env_c, now=T1)
+        broker.record_action_result(
+            Receipt(
+                action_id=env_c.action_id,
+                phase="FINISHED",
+                result=ToolResult(
+                    action_id=env_c.action_id, status="OK", completed_at=T1, duration_ms=5,
+                    candidate=cand, evidence_ids=[], result_summary="created", artifact_refs=[], effect="applied",
+                ),
+            ),
+            env_c,
+            now=T1,
+        )
+        inc = ctrl.transition_incident(
+            inc.id,
+            "VERIFYING_CANDIDATE",
+            expected_version=inc.version,
+            satisfied=frozenset({"candidate_prepared"}),
+            candidate_id=cand.candidate_id,
+            now=T1,
+        )
+        env_v_payload = {
+            "protocol_version": "2.3",
+            "action_id": "00000000-0000-4000-8000-000000000502",
+            "incident_id": inc.id,
+            "target_id": "orders-lab",
+            "lease_id": lease_b.lease_id,
+            "generation": 1,
+            "expected_route": ROUTE_A1.model_dump(mode="json"),
+            "deadline_at": T_DEADLINE,
+            "policy_version": "1",
+            "operation": {"name": "verify_candidate", "arguments": {"candidate_id": cand.candidate_id}},
+        }
+        env_v = ActionEnvelope.model_validate(env_v_payload | {"intent_sha256": canonical_sha256(env_v_payload)})
+        ctrl.record_action_intent(env_v, intended_effect="none", now=T1)
+        broker.admit_action(env_v, now=T1)
+        ver_cand = VerificationReceipt(
+            verification_id=ID8,
+            incident_id=inc.id,
+            action_id=env_v.action_id,
+            subject="candidate",
+            candidate_id=cand.candidate_id,
+            route=None,
+            revision_id=REV_ID,
+            slot_epoch=1,
+            generation=1,
+            suite_sha256="b" * 64,
+            assertions=[
+                {"id": aid, "passed": True, "expected_summary": "ok", "observed_summary": "ok"}
+                for aid in get_args(AssertionId)
+            ],
+            process_exit_code=0,
+            stability_samples=3,
+            started_at=T1,
+            completed_at=T1,
+            duration_ms=10,
+            passed=True,
+        )
+        broker.record_action_result(
+            Receipt(
+                action_id=env_v.action_id,
+                phase="FINISHED",
+                result=ToolResult(
+                    action_id=env_v.action_id, status="OK", completed_at=T1, duration_ms=10,
+                    candidate=cand, evidence_ids=[], result_summary="verified", artifact_refs=[], effect="none",
+                ),
+                verification=ver_cand,
+            ),
+            env_v,
+            now=T1,
+        )
+        inc = ctrl.transition_incident(
+            inc.id,
+            "PROMOTING",
+            expected_version=inc.version,
+            satisfied=frozenset({"bound_verification_and_reserve"}),
+            now=T1,
+        )
+
         op = {"name": "promote_candidate", "arguments": {"candidate_id": ID7, "verification_id": ID8}}
         payload = {
             "protocol_version": "2.3",
@@ -648,40 +813,39 @@ def test_healthy_streak_unsuppression_pagination_candidate_uniqueness_and_stop_s
             now=T1,
         )
 
-        # Second ACTIVE candidate blocked by uq_candidates_one_active until cand1 is discarded.
+        # Second ACTIVE candidate blocked at admission AND by uq_candidates_one_active until cand1 is discarded.
         env_c2 = make_env(
             "00000000-0000-4000-8000-000000000102",
             {"name": "create_candidate", "arguments": {"strategy": {"kind": "config", "key": "catalog_port", "value": 8001}}},
             decision_id=dec.decision_id,
         )
         ctrl.record_action_intent(env_c2, intended_effect="mutation", charge_attempt=True, now=T1)
-        broker.admit_action(env_c2, now=T1)
+        with pytest.raises(InvalidStateError, match="active candidate"):
+            broker.admit_action(env_c2, now=T1)
         with pytest.raises(sqlite3.IntegrityError):
-            broker.record_action_result(
-                Receipt(
-                    action_id=env_c2.action_id,
-                    phase="FINISHED",
-                    result=ToolResult(
-                        action_id=env_c2.action_id, status="OK", completed_at=T1, duration_ms=5,
-                        candidate=cand2, evidence_ids=[], result_summary="c2", artifact_refs=[], effect="applied",
-                    ),
+            conn.execute(
+                """
+                INSERT INTO candidates (
+                    candidate_id, incident_id, slot, artifact_json, revision_id,
+                    slot_epoch, created_generation, base_route_json, created_at,
+                    lifecycle_state, discarded_at, record_json
+                ) VALUES (?, ?, 'B', ?, ?, 2, 1, ?, ?, 'ACTIVE', NULL, ?)
+                """,
+                (
+                    cand2.candidate_id,
+                    cand2.incident_id,
+                    cand2.artifact.wire_bytes().decode("utf-8"),
+                    cand2.artifact.revision_id,
+                    cand2.base_route.wire_bytes().decode("utf-8"),
+                    cand2.created_at,
+                    cand2.wire_bytes().decode("utf-8"),
                 ),
-                env_c2,
-                now=T1,
             )
 
-        # Finish c2 as failed, discard c1, and verify ADR 0007 PROMOTING -> INVESTIGATING retry guard.
-        broker.record_action_result(
-            Receipt(
-                action_id=env_c2.action_id,
-                phase="FINISHED",
-                result=ToolResult(
-                    action_id=env_c2.action_id, status="FAILED", completed_at=T1, duration_ms=5,
-                    evidence_ids=[], result_summary="c2 blocked", artifact_refs=[], effect="none",
-                ),
-            ),
-            env_c2,
-            now=T1,
+        # Transition to VERIFYING_CANDIDATE, discard c1, and verify ADR 0007 PROMOTING -> INVESTIGATING retry guard.
+        inc1 = ctrl.transition_incident(
+            inc1.id, "VERIFYING_CANDIDATE", expected_version=inc1.version,
+            satisfied=frozenset({"candidate_prepared"}), candidate_id=cand1.candidate_id, now=T1,
         )
         env_disc = make_env(
             "00000000-0000-4000-8000-000000000103",
@@ -702,10 +866,6 @@ def test_healthy_streak_unsuppression_pagination_candidate_uniqueness_and_stop_s
             now=T1,
         )
 
-        inc1 = ctrl.transition_incident(
-            inc1.id, "VERIFYING_CANDIDATE", expected_version=inc1.version,
-            satisfied=frozenset({"candidate_prepared"}), candidate_id=cand1.candidate_id, now=T1,
-        )
         inc1 = ctrl.transition_incident(
             inc1.id, "PROMOTING", expected_version=inc1.version,
             satisfied=frozenset({"bound_verification_and_reserve"}), now=T1,
