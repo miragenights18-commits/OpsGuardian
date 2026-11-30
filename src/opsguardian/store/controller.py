@@ -27,7 +27,7 @@ from opsguardian.domain.transitions import PromotionRetry, can_transition
 
 from .audit import append_audit_event
 from .common import hydrate_control, hydrate_episode, hydrate_incident
-from .db import utc_now, verify_schema_version, write_tx
+from .db import parse_utc_ms, utc_now, verify_schema_version, write_tx
 from .errors import (
     BudgetExceededError,
     ConflictError,
@@ -538,7 +538,9 @@ class ControllerStore:
             )
             return evidence
 
-    def reserve_model_budget(self, reservation: UsageReservation) -> Budget:
+    def reserve_model_budget(
+        self, reservation: UsageReservation, *, authority: tuple[Lease, RouteRef] | None = None
+    ) -> Budget:
         """Atomically reserve worst-case micro-USD budget before a provider call."""
         with write_tx(self.conn):
             inc_row = self.conn.execute(
@@ -549,6 +551,9 @@ class ControllerStore:
             incident = hydrate_incident(inc_row)
             if incident.terminal_at is not None:
                 raise InvalidStateError("cannot reserve budget for terminal incident")
+
+            if authority is not None:
+                self._validate_reference_reservation(reservation, incident, *authority)
 
             cur = self.conn.execute(
                 """
@@ -599,6 +604,17 @@ class ControllerStore:
                 summary="model budget reserved",
                 sanitized_details={"reservation_id": reservation.reservation_id},
             )
+            if authority is not None:
+                append_audit_event(
+                    self.conn,
+                    timestamp=reservation.requested_at,
+                    incident_id=incident.id,
+                    generation=incident.generation,
+                    event_type="MODEL_REQUESTED",
+                    actor="controller",
+                    summary="model request reserved against reference budget",
+                    sanitized_details={"reservation_id": reservation.reservation_id},
+                )
             row = self.conn.execute(
                 "SELECT * FROM usage_budget WHERE session_id = ?", (reservation.session_id,)
             ).fetchone()
@@ -611,6 +627,56 @@ class ControllerStore:
                 settled_microusd=set_,
                 remaining_microusd=cap - res - set_,
             )
+
+    def _validate_reference_reservation(
+        self, reservation: UsageReservation, incident: Incident, lease: Lease, route: RouteRef
+    ) -> None:
+        state = self.conn.execute(
+            """
+            SELECT c.state, c.reconciled, c.generation, l.lease_id, l.expires_at,
+                   l.generation AS lease_generation, r.route_json, r.pending_operation
+            FROM control_state c
+            JOIN leases l ON l.incident_id = ?
+            JOIN route_state r ON r.target_id = l.target_id
+            WHERE c.id = 1
+            """,
+            (incident.id,),
+        ).fetchone()
+        if (
+            state is None or state["state"] != "RUNNING" or not state["reconciled"]
+            or incident.state != "INVESTIGATING" or incident.id != lease.incident_id
+            or incident.lease_id != lease.lease_id or state["lease_id"] != lease.lease_id
+            or not state["generation"] == state["lease_generation"] == incident.generation == lease.generation
+            or parse_utc_ms(utc_now()) >= min(
+                parse_utc_ms(state["expires_at"]), parse_utc_ms(incident.deadline_at)
+            )
+            or state["pending_operation"] or RouteRef.from_wire(state["route_json"].encode()) != route
+        ):
+            raise LeaseLostError("model request lacks current incident authority")
+        session = self.conn.execute(
+            "SELECT session_cap_microusd FROM usage_budget WHERE session_id = ?", (reservation.session_id,)
+        ).fetchone()
+        if (
+            session is None or session["session_cap_microusd"] != 1_000_000
+            or (reservation.max_input_tokens, reservation.max_output_tokens, reservation.reserved_microusd)
+            != (12_000, 2_000, 8_600)
+        ):
+            raise BudgetExceededError("model request requires the approved reference budget")
+        totals = self.conn.execute(
+            """
+            SELECT COUNT(*) AS attempts, COALESCE(SUM(
+                CASE status WHEN 'ACTUAL' THEN settled_microusd
+                            WHEN 'UNKNOWN' THEN retained_microusd
+                            ELSE reserved_microusd END
+            ), 0) AS charged
+            FROM usage_reservations WHERE incident_id = ?
+            """,
+            (incident.id,),
+        ).fetchone()
+        if totals["attempts"] >= 12 or incident.tool_count >= 24:
+            raise BudgetExceededError("model request count exhausted")
+        if totals["charged"] + reservation.reserved_microusd > 120_000:
+            raise BudgetExceededError("incident reference budget exhausted")
 
     def settle_model_budget(
         self, usage: Usage, *, incident_id: str, now: str | None = None

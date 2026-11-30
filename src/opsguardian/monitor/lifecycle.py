@@ -56,6 +56,10 @@ class StartupNotReadyError(RuntimeError):
     """Raised when startup baseline checks, broker readiness, or clean-incident preconditions fail."""
 
 
+class UncertainHandoffError(RuntimeError):
+    """The handoff encountered a broker action without authoritative outcome."""
+
+
 class MonitorLifecycleConfig(BaseModel):
     """Validated runtime settings for monitor incident scheduling and diagnostics."""
 
@@ -306,12 +310,20 @@ class IncidentLifecycleCoordinator:
     def _close_incident(
         self, client: RunnerClient, incident: Incident, *, lease: Lease | None = None
     ) -> None:
+        attempted = (
+            incident.recovery_mode is not None
+            or incident.attempt_count > 0
+            or incident.state
+            in ("EXECUTING", "VERIFYING_CANDIDATE", "PROMOTING", "VERIFYING_ACTIVE", "ROLLING_BACK")
+        )
+        terminal_state = "FAILED_SAFE" if attempted else "ESCALATED"
+        outcome = "failed_safe" if attempted else "escalated"
         close_req = CloseRequest(
             protocol_version="2.3",
             expected_incident_version=incident.version,
             generation=incident.generation,
-            terminal_state="ESCALATED",
-            outcome="escalated",
+            terminal_state=terminal_state,
+            outcome=outcome,
             **({"error_code": "LEASE_LOST"} if lease is None else {"lease_id": lease.lease_id}),
         )
         try:
@@ -605,6 +617,9 @@ class IncidentLifecycleCoordinator:
                 if self.on_handoff is not None and not self.stop_event.is_set() and not hb.fenced_event.is_set():
                     self.on_handoff(handoff)
                 return handoff
+            except UncertainHandoffError:
+                hb.fenced_event.set()
+                return None
             except (RunnerProtocolError, RunnerTransportError, StoreError):
                 return None
             finally:

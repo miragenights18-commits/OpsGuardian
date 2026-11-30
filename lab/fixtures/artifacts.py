@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -65,6 +66,8 @@ def stage_app_snapshot(
     override_files: dict[str, Path] | None = None,
 ) -> Path:
     """Stage an immutable application snapshot directory without symlinks."""
+    if target_dir.is_symlink():
+        raise ValueError("snapshot destination cannot be a symlink")
     target_dir.mkdir(parents=True, exist_ok=True)
     overrides = override_files or {}
     for key in overrides:
@@ -74,7 +77,13 @@ def stage_app_snapshot(
         src = overrides.get(name, base_app_dir / name)
         if src.is_symlink() or not src.is_file():
             raise ValueError(f"invalid source file: {src}")
-        shutil.copyfile(src, target_dir / name)
+        with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+            fd = os.open(target_dir / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as destination:
+                shutil.copyfileobj(source, destination)
+                if name == "pricing.py":
+                    # Compose mounts this inode directly into the unprivileged app.
+                    os.fchmod(destination.fileno(), 0o644)
     compute_source_sha256(target_dir)
     return target_dir
 

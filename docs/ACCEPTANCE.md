@@ -1,5 +1,7 @@
 # OpsGuardian v2.3 — acceptance criteria and implementation gates
 
+ADR 0011 permits implementation and isolated TEST evidence out of formal gate order. All acceptance dependencies, safety prerequisites and human reviews below still apply.
+
 These are proposed engineering acceptance tests, not results. The team must execute them and document real outcomes. Do not replace official Trap Pack with local tests. Every test has an input, expected independently observable outcome and retained evidence. Deterministic fake providers are allowed for tests, but the live demonstration must use a real provider and real operations. All failures, unsupported cases and skipped tests reported explicitly.
 
 ## 1. Non-negotiable invariants
@@ -16,6 +18,8 @@ I09: Every decision, action and verification has auditable provenance; no secret
 I10: Live mode never substitutes fake provider output, hardcoded fault solution or synthetic trace. No model context includes fixture identity or expected answer.
 I11: No external egress from untrusted lab code or secrets mounted; actual test required. No real money without approval and cap.
 I12: All loops, queues, subprocesses and model calls bounded. No new work after budget/deadline; record cancellation and reconciliation separately.
+
+A04b additionally exercises ADR 0009 reference reservation and settlement, unknown retention, concurrent admission, restart/reset persistence, billing/attestation refusal, and TEST versus provider-spend labels. These cases supplement F03 and the existing safety cases. Full G4 still requires an operator-authorized real unattended recovery. ADR 0010 revision 2 verifies one-text measurement/binding, 8,000/8,001 admission, observed 12,000/2,000 usage bounds, durable fences, and separate reference overrun reporting. An offline provider stub can prove local behavior only.
 
 ## 2. Gate matrix (proof; exact sequential tickets in MODULES.md)
 

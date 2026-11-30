@@ -37,6 +37,17 @@ def _route(slot: str, route_epoch: int, rev: str) -> RouteRef:
     )
 
 
+def test_route_publication_refuses_symlinked_mount_root(tmp_path):
+    other = tmp_path / "private"
+    other.mkdir(mode=0o700)
+    route_dir = tmp_path / "route"
+    route_dir.symlink_to(other, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        write_route_pointer_atomic(route_dir / "active_route.json", _route("A", 1, "a" * 64))
+    assert list(other.iterdir()) == []
+    assert other.stat().st_mode & 0o777 == 0o700
+
+
 def _req(port: int, method: str, path: str, body: bytes | None = None):
     conn = HTTPConnection("127.0.0.1", port, timeout=3.0)
     try:

@@ -16,7 +16,7 @@ _REDACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED]"),
     (
         re.compile(
-            r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)[A-Z0-9_]*\s*[=:]\s*)([^\s,;\"']+)"
+            r"(?i)\b([A-Z0-9_]*(?:API_KEY|SIGNING_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)[A-Z0-9_]*\s*[=:]\s*)([^\s,;\"']+)"
         ),
         r"\1[REDACTED]",
     ),

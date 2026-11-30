@@ -1,0 +1,8 @@
+# Safety and operating limits
+
+- **Isolation**: Use only the synthetic `orders-lab` target in authorized `opsguardian-test` / `opsguardian-live` namespaces. Candidate containers run as non-root `65532:65532` with `ReadonlyRootfs=True`, `cap_drop=ALL`, internal Docker slot networks, and no Docker socket or host secret mounts.
+- **Broker authority & verification**: Model outputs are untrusted proposals; unknown tools, extra keys, arbitrary URLs/paths, and stale generations/routes are denied. Active promotion requires a fresh passing independent candidate `VerificationReceipt` (14 assertions, 3 stability samples) and `RESOLVED` requires a passing active `VerificationReceipt` committed solely by the broker.
+- **Unknown-effect fencing**: Any ambiguous or interrupted mutation is recorded as `UNKNOWN` and fenced to `RECOVERY_REQUIRED` without blind replay.
+- **Independent STOP**: `POST /v1/control/stop` accepts only the dedicated `stop_relay` credential (`runner.relay` or authenticated `/api/v1/control/stop` session relay). `STOP` cancels tracked subprocesses, blocks new mutations, and never acknowledges `STOPPED` until quiescence is proven.
+- **Redaction & credentials**: `src/opsguardian/policy/redaction.py` strips control chars, bounds excerpts, and redacts credential patterns (`Bearer`, `sk-*`, `API_KEY`, `SIGNING_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, URL userinfo). Secrets live in owner-only (`0600`) files outside the repository checkout.
+- **Trust assumptions & gaps**: Single-UID host setups share an OS trust domain between operator, controller, and broker processes. See [docs/CONTRACTS.md](docs/CONTRACTS.md), [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md), and [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md).

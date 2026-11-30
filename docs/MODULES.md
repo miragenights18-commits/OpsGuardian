@@ -1,5 +1,7 @@
 # OpsGuardian v2.3 — normative module work orders
 
+ADR 0011 permits implementation and isolated TEST evidence out of formal gate order. All acceptance dependencies, safety prerequisites and human reviews below still apply.
+
 This is the ONLY implementation work-order file. A single coding assistant implements tickets sequentially, one at a time, in the same repository. The human chooses/approves each ticket. The details below are requirements, not prompts to paste. Read ARCHITECTURE, CONTRACTS (especially §10), ACCEPTANCE and AGENTS before each ticket. A ticket may touch only its listed files; any required shared-contract change must be approved through an ADR first. Test fixtures and documented setup are not live functionality. No extra features. All tickets require actual command output and STATE/HANDOFF updates. All scope limits remain in force across context compaction.
 
 ## Ordered dependency graph
@@ -62,6 +64,8 @@ Ticket A04a (G4 subset), depends G1 and lab/broker read interface. Own monitor/,
 ### A04b — runtime model adapter and controller
 
 Ticket A04b (G4), depends A04a, G3, A06a. Own agent/, tools translation, verification/ client and integration tests. Implement one operator-approved real provider with async timeout, strict one-action proposal, evidence ID validation, redacted bounded context, cost reservations, audited decisions and no silent fake fallback. Implement deterministic TEST provider for tests, explicitly marked. Controller drives investigation, typed config recovery, candidate verification, promotion, active verification, broker finalize_resolution and safe terminal states. Include cleanup and rollback budgets; no direct Docker or state bypass. First run deterministic end-to-end against actual lab then ask operator to run approved live test, with actual LLM selection and full trace. G4 requires real unattended config recovery, not fake output. Record model cost and all actual outcomes.
+
+A04b uses ADR 0009 reference accounting and the separately authorized free-tier-only Gemini configuration. Keep actual provider spend separate from reference budget and require a dedicated billing-disabled project attestation plus explicit live-run authorization.
 
 ### A05 — other strategies and robustness
 

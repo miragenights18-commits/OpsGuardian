@@ -390,8 +390,8 @@ class LabDockerOps:
         registry_id: str = "orders-lab-baseline",
     ) -> ArtifactRef:
         slot_root = self.config.slots_dir / slot
-        slot_root.mkdir(parents=True, exist_ok=True)
         ensure_safe_subpath(self.config.runtime_dir, slot_root)
+        slot_root.mkdir(parents=True, exist_ok=True)
         cfg_path = self.config.slot_config_path(slot)
         app_dir = self.config.slot_app_dir(slot)
         ensure_safe_subpath(self.config.runtime_dir, cfg_path)
@@ -404,6 +404,7 @@ class LabDockerOps:
             overrides = {"pricing.py": pricing_src}
 
         stage_tmp = slot_root / ".staging_app"
+        ensure_safe_subpath(self.config.runtime_dir, stage_tmp)
         if stage_tmp.exists():
             shutil.rmtree(stage_tmp)
         stage_app_snapshot(self.config.base_app_dir, stage_tmp, override_files=overrides)

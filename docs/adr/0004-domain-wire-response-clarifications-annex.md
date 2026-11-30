@@ -97,7 +97,7 @@ AuditEvent is {sequence Pos,event_id UUID,timestamp UTC,incident_id? UUID,action
 
 All broker routes use existing role credentials over UDS. JSON POSTs require application/json and protocol_version:"2.3"; GETs are bodyless. JSON body limit 64 KiB and response limit 256 KiB. Broker success bodies are the named objects directly below, with no protocol version echoed. 204 carries no body. Error envelope and codes appear below.
 
-Worker-only routes are dispatch, incident action receipt lookup, lease operations and incident close. The proposed closure readback is worker-only. Control read is available to worker, operator and stop-relay. POST /v1/control/stop authorizes only the stop-relay credential. Reject valid direct operator and worker credentials with 403 NOT_ALLOWED. The authenticated public operator STOP uses the independently supervised relay, which retains its status-read permission. The relay credential never reaches the browser or model. The broker watchdog and internal safety supervisor retain their internal safety functions. Reset, rearm, fault and operator receipt lookup are operator-only. These role checks precede any disclosure of receipt existence. No broker route accepts browser session credentials. Any role matrix entry beyond the already adopted permissions requires separate approval.
+Worker-only routes are dispatch, incident action receipt lookup, lease operations and incident close. Closure readback is worker-only. Control read is available to worker, operator and stop-relay. POST /v1/control/stop authorizes only the stop-relay credential. Reject valid direct operator and worker credentials with 403 NOT_ALLOWED. The authenticated public operator STOP uses the independently supervised relay, which retains its status-read permission. The relay credential never reaches the browser or model. The broker watchdog and internal safety supervisor retain their internal safety functions. Reset, rearm, fault and operator receipt lookup are operator-only. These role checks precede any disclosure of receipt existence. No broker route accepts browser session credentials. Any role matrix entry beyond the already adopted permissions requires separate approval.
 
 | Action phase | Journal and allowed status/effect | Wire |
 |---|---|---|
@@ -127,7 +127,7 @@ Reconciliation is {reconciliation_id UUID,action_id UUID,incident_id UUID,operat
 | POST /lease/heartbeat | version, incident_id UUID, lease_id UUID, generation UInt → 200 {expires_at UTC} only after valid renewal |
 | POST /lease/release | heartbeat fields → 204 only after proven exact release |
 | POST /incidents/{id}/close | version, expected_incident_version UInt,generation UInt,lease_id? UUID,terminal_state (see table),error_code? ErrorCode,outcome Outcome restricted to matching non-RESOLVED value → 200 committed terminal Incident |
-| GET /incidents/{id}/closure (proposed) | Worker scoped to its namespace and incident; 200 committed terminal Incident, 409 known open, 404 absent, 503 unavailable. No list, evidence, control or mutation authority. |
+| GET /incidents/{id}/closure | Worker scoped to its namespace and incident; 200 committed terminal Incident, 409 known open, 404 absent, 503 unavailable. No list, evidence, control or mutation authority. |
 | POST /operator/fault | version, operation_id UUID, expected_generation UInt, expected_route RouteRef, scenario config/dependency/regression/compound → 202 {operation_id,phase ACCEPTED/RUNNING,receipt_available:false}; 200 matching recorded terminal OperatorReceipt |
 | GET /operator/receipts/{operation_id} | Operator-only, 200 OperatorReceipt, 404 proven never admitted, 503 unavailable |
 
@@ -135,7 +135,7 @@ ControlSnapshot is {state ControlState,generation UInt,requested_at? UTC,ack_at?
 
 OperatorReceipt is {operation_id UUID,phase ACCEPTED/RUNNING/FINISHED/REJECTED/UNKNOWN,result? OperatorResult}. OperatorResult is {effect Effect,status ToolStatus,generation UInt,before RouteRef,after? RouteRef,completed_at UTC,error_code? ErrorCode}. Phase/result presence follows the action matrix without incident/action/verification IDs. Persist OperatorIntent {operation_id UUID,expected_generation UInt,expected_route RouteRef,scenario,admitted_at UTC} separately; compare the canonical validated fault request including version for duplicate identity and never repeat an operation. Operator receipts and scenario labels are excluded from model context and browser control. Audit operator events are sanitized.
 
-Release proof is a durable broker event with incident_id, lease_id, generation and event timestamp written in the same transaction as release, including releases performed by terminalization. Consult exact proof under the gate for a retry; otherwise conflict. Existing active work blocks a fresh release; no successor lease may be affected. An expired or stale lease cannot heartbeat. Close uses CAS under the admission gate, commits audit/suppression/release once, and returns the committed Incident. For stale CAS or response loss use the proposed scoped readback, never blindly retry. A nonterminal, missing or unavailable read is not evidence of closure. Omitted lease is permitted only in DETECTED with no admitted effects and broker confirmation. The proposed read path returns the current stored incident, so subsequent report attachment is allowed without changing the committed terminal decision.
+Release proof is a durable broker event with incident_id, lease_id, generation and event timestamp written in the same transaction as release, including releases performed by terminalization. Consult exact proof under the gate for a retry; otherwise conflict. Existing active work blocks a fresh release; no successor lease may be affected. An expired or stale lease cannot heartbeat. Close uses CAS under the admission gate, commits audit/suppression/release once, and returns the committed Incident. For stale CAS or response loss use the scoped readback, never blindly retry. A nonterminal, missing or unavailable read is not evidence of closure. Omitted lease is permitted only in DETECTED with no admitted effects and broker confirmation. The read path returns the current stored incident, so subsequent report attachment is allowed without changing the committed terminal decision.
 
 | State | Derived outcome |
 |---|---|
@@ -153,7 +153,7 @@ All public JSON successes add required schema_version:"2.3" to the fields below.
 
 | Route | Success payload beyond schema_version |
 |---|---|
-| GET /healthz | 200 {process_ok:true,runner_reachable bool}; minimal process observation |
+| GET /healthz | 200 {schema_version:"2.3",process_ok:true,runner_reachable bool}; minimal process observation per the adoption decision below |
 | GET /api/v1/status | 200 {control ControlObservation,runner_reachable bool,mode Mode,active_incident_id~ UUID,target TargetObservation,budget Budget,last_event_sequence UInt} |
 | GET /api/v1/incidents | 200 {items Incident[0..100],next_cursor~ Cursor}; newest first by created_at/id |
 | GET /api/v1/incidents/{id} | 200 {incident Incident,evidence Evidence[],decisions Decision[],actions ActionView[],verifications VerificationReceipt[],report~ Report}; full bounded shared records supersede earlier preview wording |
@@ -204,3 +204,4 @@ Preserve all existing acceptance IDs. Add partial G1 tests named `test_wire_23_v
 ### STOP regression ownership
 
 A01a checks the closed versioned STOP request and response DTOs. G3 covers `test_broker_stop_denies_worker_and_direct_operator` and `test_broker_stop_accepts_relay_credential`. G6 covers fencing, quiescence and truthful acknowledgement under the existing stop tests. G7 covers `test_authenticated_public_stop_uses_scoped_relay`, including credential isolation. These are planned checks.
+ADR 0009 specifies the cost basis for free-tier reference sessions. Existing reservation, settlement and usage wire fields retain their shapes. Reports and status presentations must identify the cost basis and distinguish it from provider billing.

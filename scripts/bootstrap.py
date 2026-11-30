@@ -9,6 +9,7 @@ from typing import Iterator
 from uuid import uuid4
 
 from lab.fixtures.artifacts import compute_source_sha256, load_and_hash_config
+from runner.config import ensure_safe_subpath, write_bytes_atomic
 from opsguardian.domain.records import ArtifactRef, BootstrapCheck, RouteRef
 from opsguardian.store import (
     BrokerStore,
@@ -41,21 +42,15 @@ def exclusive_maintenance_lock(lock_path: Path) -> Iterator[None]:
 
 def write_route_pointer_atomic(route_file: Path, route: RouteRef) -> None:
     """Atomically write broker-owned route JSON file and fsync file and directory."""
-    route_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = route_file.with_name(f".{route_file.name}.{os.getpid()}.tmp")
-    data = route.wire_bytes() + b"\n"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    # The gateway mounts this directory directly and opens the known filename.
+    ensure_safe_subpath(route_file.parent.parent, route_file)
+    route_file.parent.mkdir(exist_ok=True)
+    fd = os.open(route_file.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.write(fd, data)
-        os.fsync(fd)
+        os.fchmod(fd, 0o711)
     finally:
         os.close(fd)
-    os.replace(tmp_path, route_file)
-    dir_fd = os.open(route_file.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    write_bytes_atomic(route_file, route.wire_bytes() + b"\n", mode=0o644)
 
 
 def build_baseline_artifact(

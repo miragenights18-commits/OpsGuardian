@@ -1,0 +1,8 @@
+# ADVISORY ONLY — verify exact schema and field names against the official
+# Agentware 2026 submission form distributed via organizer email/Discord.
+schema_version = "advisory"
+name = "OpsGuardian"
+track = "Developer Workflow"
+pitch = "OpsGuardian detects and investigates quotation-service faults, constrains proposed repairs through deterministic policy, executes isolated candidate recovery, and requires independent verification with a separate STOP relay and audit trail."
+mode_verified = "TEST"
+live_status = "ESCALATED (incident 245df3e5-d214-4cc4-be72-497392ed8a10; G4 pending)"
