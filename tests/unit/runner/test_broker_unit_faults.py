@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any, Literal, get_args
 from uuid import uuid4
 
@@ -1156,9 +1157,22 @@ def test_lease_expiry_and_stale_generation_rejected_over_ipc(tmp_path):
                     worker.dispatch(e_exp)
                 assert exc_disp.value.status_code == 409 and exc_disp.value.error.error.code == "LEASE_LOST"
 
+                controller_read = _envelope(
+                    str(uuid4()), inc_id, l1.lease_id,
+                    {"name": "inspect_health", "arguments": {}}, route=init_route,
+                )
+                ctrl.record_action_intent(controller_read)
+                with pytest.raises(RunnerProtocolError) as expired_controller_read:
+                    worker.dispatch(controller_read)
+                assert expired_controller_read.value.error.error.code == "LEASE_LOST"
+
                 # Release expired lease and STOP -> generation advances 1 -> 2.
                 st_s, snap_s = relay.stop(StopRequest(protocol_version="2.3"))
                 assert st_s == 202 and snap_s.generation == 2
+
+                with pytest.raises(RunnerProtocolError) as stale_controller_read:
+                    worker.dispatch(controller_read)
+                assert stale_controller_read.value.error.error.code == "STALE_GENERATION"
 
                 # Stale generation 1 rejected on heartbeat, acquire, and close -> 409 STALE_GENERATION.
                 with pytest.raises(RunnerProtocolError) as exc_shb:
@@ -1324,9 +1338,27 @@ def test_concurrent_stop_vs_finalize_resolution_races(tmp_path):
             conn.close()
 
 
-def test_concurrent_stop_not_blocked_by_long_dispatch_and_adr0007_negative_guards(tmp_path):
-    """Verify UDS STOP returns promptly while a long dispatch is in flight, and test ADR 0007 negative guards."""
+def test_s19_s20_heartbeat_and_stop_bypass_saturated_dispatch_pool(tmp_path, monkeypatch):
+    """Renew the running lease and fence it over UDS with all ordinary worker capacity occupied."""
     import threading
+
+    import anyio
+    from opsguardian.domain.broker import LeaseHeartbeatRequest
+    from runner.ipc import server
+
+    create_app = server.create_broker_app
+
+    def create_constrained_app(service, credentials):
+        app = create_app(service, credentials)
+
+        @app.middleware("http")
+        async def constrain_default_pool(request, call_next):
+            anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+            return await call_next(request)
+
+        return app
+
+    monkeypatch.setattr(server, "create_broker_app", create_constrained_app)
 
     cfg = _make_config(tmp_path)
     init_route = RouteRef(
@@ -1351,7 +1383,7 @@ def test_concurrent_stop_not_blocked_by_long_dispatch_and_adr0007_negative_guard
         with UdsBrokerServer(sock, svc, CREDS):
             with (
                 RunnerClient(sock, token=CREDS.worker_token, timeout_s=10.0) as worker,
-                RunnerClient(sock, token=CREDS.stop_relay_token, timeout_s=5.0) as relay,
+                RunnerClient(sock, token=CREDS.stop_relay_token, timeout_s=1.0) as relay,
             ):
                 lease = worker.acquire_lease(
                     LeaseAcquireRequest(
@@ -1406,10 +1438,23 @@ def test_concurrent_stop_not_blocked_by_long_dispatch_and_adr0007_negative_guard
                 t_vc = threading.Thread(target=_run_vc, daemon=True)
                 t_vc.start()
                 assert in_verifier.wait(timeout=5.0)
-                st_stop, snap_stop = relay.stop(StopRequest(protocol_version="2.3"))
-                assert st_stop == 202 and snap_stop.state == "STOPPING" and snap_stop.generation == 2
-                release_verifier.set()
-                t_vc.join(timeout=5.0)
+                try:
+                    with RunnerClient(sock, token=CREDS.worker_token, timeout_s=1.0) as heartbeat:
+                        req = LeaseHeartbeatRequest(
+                            protocol_version="2.3", incident_id=inc_id, lease_id=lease.lease_id, generation=1
+                        )
+                        renewed = heartbeat.heartbeat_lease(req)
+                        assert renewed.expires_at > lease.expires_at
+                        assert StoreReader(conn).get_lease("orders-lab").expires_at == renewed.expires_at
+                        st_stop, snap_stop = relay.stop(StopRequest(protocol_version="2.3"))
+                        assert st_stop == 202 and snap_stop.state == "STOPPING" and snap_stop.generation == 2
+                        with pytest.raises(RunnerProtocolError) as late:
+                            heartbeat.heartbeat_lease(req)
+                        assert late.value.error.error.code == "STALE_GENERATION"
+                        assert t_vc.is_alive()
+                finally:
+                    release_verifier.set()
+                    t_vc.join(timeout=5.0)
                 assert vc_out["res"][0] == 200
     finally:
         conn.close()
@@ -1558,5 +1603,386 @@ def test_adr0007_replacement_guards_and_foreign_decision_rejected(tmp_path):
                 ctrl.record_action_intent(e_fresh_rep, intended_effect="mutation", charge_attempt=True)
                 st_ok, r_ok = worker.dispatch(e_fresh_rep)
                 assert st_ok == 200 and r_ok.phase == "FINISHED" and r_ok.result.candidate is not None
+    finally:
+        conn.close()
+
+
+def test_adr0008_controller_diagnostics_authority_bounds_and_counter_cap(tmp_path: Path) -> None:
+    import concurrent.futures
+    from opsguardian.store.errors import BudgetExceededError
+
+    cfg = _make_config(tmp_path)
+    init_route = RouteRef(
+        target_id="orders-lab",
+        slot="A",
+        revision_id=BASELINE_ARTIFACT.revision_id,
+        slot_epoch=1,
+        route_epoch=1,
+    )
+    conn, inc_id = _setup_db_and_incident(cfg, init_route)
+    try:
+        lab = _FakeLabOps(cfg, init_route)
+        lab.sample_logs = "ERROR sk-secret99887766 API_KEY=topsecret\n"
+        svc = BrokerProtocolService(
+            conn, executor=BrokerExecutor(conn, cfg, lab), allow_test_executor=True
+        )
+        ctrl = ControllerStore(conn)
+        sock = tmp_path / "run" / "broker.sock"
+        with UdsBrokerServer(sock, svc, CREDS):
+            with (
+                RunnerClient(sock, token=CREDS.worker_token) as worker,
+                RunnerClient(sock, token=CREDS.operator_token) as operator,
+                RunnerClient(sock, token=CREDS.stop_relay_token) as relay,
+            ):
+                lease = worker.acquire_lease(
+                    LeaseAcquireRequest(
+                        protocol_version="2.3", incident_id=inc_id, target_id="orders-lab", generation=1
+                    )
+                )
+
+                # 1. Wrong state (DETECTED) rejects missing-decision inspect_health.
+                e_detected = _envelope(
+                    str(uuid4()),
+                    inc_id,
+                    lease.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                )
+                ctrl.record_action_intent(e_detected, intended_effect="none")
+                with pytest.raises(RunnerProtocolError) as exc_det:
+                    worker.dispatch(e_detected)
+                assert exc_det.value.status_code == 409 and exc_det.value.error.error.code == "INVALID_STATE"
+
+                # Transition DETECTED -> INVESTIGATING.
+                v = StoreReader(conn).get_incident(inc_id).version
+                ctrl.transition_incident(
+                    inc_id,
+                    "INVESTIGATING",
+                    expected_version=v,
+                    satisfied=frozenset({"durable_trigger_and_lease"}),
+                )
+
+                # 2. All 5 allowed controller diagnostics without decision_id succeed, redact secrets, and preserve replay.
+                for op in (
+                    {"name": "inspect_health", "arguments": {}},
+                    {"name": "inspect_revision", "arguments": {}},
+                    {"name": "inspect_diff", "arguments": {}},
+                    {"name": "inspect_dependency", "arguments": {}},
+                    {"name": "inspect_logs", "arguments": {"component": "app", "lines": 25}},
+                ):
+                    env_ok = _envelope(
+                        str(uuid4()),
+                        inc_id,
+                        lease.lease_id,
+                        op,
+                        route=init_route,
+                    )
+                    ctrl.record_action_intent(env_ok, intended_effect="none")
+                    st_d, rec_d = worker.dispatch(env_ok)
+                    assert st_d == 200 and isinstance(rec_d, Receipt) and rec_d.phase == "FINISHED"
+                    assert rec_d.result is not None and rec_d.result.status == "OK"
+                    assert "sk-secret99887766" not in rec_d.result.result_summary
+                    assert "topsecret" not in rec_d.result.result_summary
+                    # Duplicate action_id same digest replays recorded receipt without double charging.
+                    st_dup, rec_dup = worker.dispatch(env_ok)
+                    assert st_dup == 200 and rec_dup == rec_d
+
+                # Different digest on same action_id -> 409 INTENT_CONFLICT.
+                bad_dup_payload = {
+                    "protocol_version": "2.3",
+                    "action_id": env_ok.action_id,
+                    "incident_id": inc_id,
+                    "target_id": "orders-lab",
+                    "lease_id": lease.lease_id,
+                    "generation": 1,
+                    "expected_route": init_route.model_dump(mode="json"),
+                    "deadline_at": T_FUTURE,
+                    "policy_version": "1",
+                    "operation": {"name": "inspect_health", "arguments": {}},
+                }
+                bad_dup = ActionEnvelope.model_validate(
+                    bad_dup_payload | {"intent_sha256": canonical_sha256(bad_dup_payload)}
+                )
+                with pytest.raises(RunnerProtocolError) as exc_dup:
+                    worker.dispatch(bad_dup)
+                assert exc_dup.value.status_code == 409 and exc_dup.value.error.error.code == "INTENT_CONFLICT"
+
+                # 3. Valid bound decision on inspect_source & inspect_health succeeds; invalid decision NEVER falls back!
+                dec_src = str(uuid4())
+                _record_dummy_decision(
+                    conn, inc_id, dec_src, init_route, action={"name": "read_source", "arguments": {"file": "config"}}
+                )
+                e_src = _envelope(
+                    str(uuid4()),
+                    inc_id,
+                    lease.lease_id,
+                    {"name": "inspect_source", "arguments": {"file": "config"}},
+                    route=init_route,
+                    decision_id=dec_src,
+                )
+                ctrl.record_action_intent(e_src, intended_effect="none")
+                st_src, rec_src = worker.dispatch(e_src)
+                assert st_src == 200 and rec_src.phase == "FINISHED"
+
+                # Invalid supplied decision_id (wrong operation) on inspect_health must reject, never fall back.
+                e_bad_dec = _envelope(
+                    str(uuid4()),
+                    inc_id,
+                    lease.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                    decision_id=dec_src,
+                )
+                ctrl.record_action_intent(e_bad_dec, intended_effect="none")
+                with pytest.raises(RunnerProtocolError) as exc_bad_dec:
+                    worker.dispatch(e_bad_dec)
+                assert exc_bad_dec.value.status_code == 409 and exc_bad_dec.value.error.error.code == "INVALID_STATE"
+
+                # 4. Wrong role, unrecorded intent, wrong route, expired deadline, stale generation.
+                with pytest.raises(RunnerProtocolError) as exc_role:
+                    operator.dispatch(e_detected)
+                assert exc_role.value.status_code == 403 and exc_role.value.error.error.code == "NOT_ALLOWED"
+                with pytest.raises(RunnerProtocolError) as exc_role2:
+                    relay.dispatch(e_detected)
+                assert exc_role2.value.status_code == 403 and exc_role2.value.error.error.code == "NOT_ALLOWED"
+
+                e_unrecorded = _envelope(
+                    str(uuid4()),
+                    inc_id,
+                    lease.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                )
+                with pytest.raises(RunnerProtocolError) as exc_unrec:
+                    worker.dispatch(e_unrecorded)
+                assert exc_unrec.value.status_code == 409 and exc_unrec.value.error.error.code == "INVALID_STATE"
+
+                wrong_route = RouteRef(
+                    target_id="orders-lab",
+                    slot="B",
+                    revision_id=BASELINE_ARTIFACT.revision_id,
+                    slot_epoch=1,
+                    route_epoch=99,
+                )
+                e_route = _envelope(
+                    str(uuid4()),
+                    inc_id,
+                    lease.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=wrong_route,
+                )
+                ctrl.record_action_intent(e_route, intended_effect="none")
+                with pytest.raises(RunnerProtocolError) as exc_rt:
+                    worker.dispatch(e_route)
+                assert exc_rt.value.status_code == 409 and exc_rt.value.error.error.code == "ROUTE_CONFLICT"
+
+                e_past = _envelope(
+                    str(uuid4()),
+                    inc_id,
+                    lease.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                    deadline="2020-01-01T00:00:00.000Z",
+                )
+                ctrl.record_action_intent(e_past, intended_effect="none")
+                with pytest.raises(RunnerProtocolError) as exc_dl:
+                    worker.dispatch(e_past)
+                assert exc_dl.value.status_code == 409 and exc_dl.value.error.error.code == "DEADLINE"
+
+                # 5. Count 0 and forged intent / concurrent reuse / exact 19->20->21 cap checks.
+                # Note: e_detected/e_route/e_past incremented controller_op_count without broker admission; reset counters cleanly on a fresh incident for exact 0/19/20/21 proof.
+                with svc._gate:
+                    conn.execute("DELETE FROM leases WHERE incident_id = ?", (inc_id,))
+                    conn.execute(
+                        "UPDATE incidents SET state = 'ESCALATED', terminal_at = ?, outcome = 'escalated', lease_id = NULL WHERE id = ?",
+                        (T0, inc_id),
+                    )
+                    conn.execute("UPDATE monitor_episodes SET active_incident_id = NULL, suppressed = 0, failure_streak = 0 WHERE target_id = 'orders-lab'")
+                    conn.commit()
+
+                inc2_id = str(uuid4())
+                trig2 = Evidence(
+                    id=str(uuid4()),
+                    incident_id=inc2_id,
+                    kind="readiness",
+                    source_id="monitor",
+                    observed_at=T0,
+                    route=init_route,
+                    trust_label="TRUSTED_OBSERVATION",
+                    excerpt="503",
+                    sha256=canonical_sha256("503"),
+                    truncated=False,
+                    redaction_count=0,
+                )
+                for k in range(3):
+                    ctrl.record_monitor_sample(
+                        MonitorSample(
+                            sample_id=str(uuid4()),
+                            target_id="orders-lab",
+                            generation=1,
+                            observed_at=T0,
+                            route=init_route,
+                            process_ok=True,
+                            ready_ok=False,
+                            functional_ok=False,
+                        ),
+                        trigger_evidence=trig2 if k == 2 else None,
+                        incident_id=inc2_id,
+                        fingerprint="b" * 64,
+                        deadline_at=T_FUTURE,
+                    )
+                lease2 = worker.acquire_lease(
+                    LeaseAcquireRequest(
+                        protocol_version="2.3", incident_id=inc2_id, target_id="orders-lab", generation=1
+                    )
+                )
+                ctrl.transition_incident(
+                    inc2_id,
+                    "INVESTIGATING",
+                    expected_version=0,
+                    satisfied=frozenset({"durable_trigger_and_lease"}),
+                )
+
+                # Count 0 forged actions row (bypassing controller_op_count increment) rejected by broker.
+                e_zero = _envelope(
+                    str(uuid4()),
+                    inc2_id,
+                    lease2.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                )
+                with svc._gate:
+                    conn.execute(
+                        """
+                        INSERT INTO actions (
+                            action_id, incident_id, decision_id, operation, envelope_json,
+                            intent_sha256, phase, intended_effect, expected_route_json,
+                            created_at, updated_at
+                        ) VALUES (?, ?, NULL, 'inspect_health', ?, ?, 'INTENT_RECORDED', 'none', ?, ?, ?)
+                        """,
+                        (
+                            e_zero.action_id,
+                            inc2_id,
+                            e_zero.wire_bytes().decode("utf-8"),
+                            e_zero.intent_sha256,
+                            init_route.wire_bytes().decode("utf-8"),
+                            T0,
+                            T0,
+                        ),
+                    )
+                    conn.commit()
+                with pytest.raises(RunnerProtocolError) as exc_zero:
+                    worker.dispatch(e_zero)
+                assert exc_zero.value.status_code == 409 and exc_zero.value.error.error.code == "BUDGET_EXCEEDED"
+
+                # Charge 1 valid intent (controller_op_count=1); concurrent distinct forged action sharing count=1 admits at most 1.
+                e_one = _envelope(
+                    str(uuid4()),
+                    inc2_id,
+                    lease2.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                )
+                ctrl.record_action_intent(e_one, intended_effect="none")
+                # SQLite also prevents persisting a twenty-first charge directly.
+                with svc._gate:
+                    with pytest.raises(sqlite3.IntegrityError, match="controller_op_count"):
+                        conn.execute("UPDATE incidents SET controller_op_count = 21 WHERE id = ?", (inc2_id,))
+                    conn.execute("UPDATE incidents SET lease_id = NULL WHERE id = ?", (inc2_id,))
+                    conn.commit()
+                with pytest.raises(RunnerProtocolError) as inconsistent_lease:
+                    worker.dispatch(e_one)
+                assert inconsistent_lease.value.error.error.code == "LEASE_LOST"
+
+                with svc._gate:
+                    conn.execute("UPDATE incidents SET lease_id = ? WHERE id = ?", (lease2.lease_id, inc2_id))
+                    conn.commit()
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    def _disp(env_arg: ActionEnvelope) -> int:
+                        with RunnerClient(sock, token=CREDS.worker_token) as w2:
+                            try:
+                                st_c, _ = w2.dispatch(env_arg)
+                                return st_c
+                            except RunnerProtocolError as ex:
+                                return ex.status_code
+
+                    results = list(pool.map(_disp, [e_one, e_zero]))
+                assert sorted(results) == [200, 409]
+
+                # Advance through 2..19, verify 20th succeeds, 21st rejected by ControllerStore and forged broker dispatch.
+                for idx in range(2, 20):
+                    e_n = _envelope(
+                        str(uuid4()),
+                        inc2_id,
+                        lease2.lease_id,
+                        {"name": "inspect_health", "arguments": {}},
+                        route=init_route,
+                    )
+                    ctrl.record_action_intent(e_n, intended_effect="none")
+                    st_n, _ = worker.dispatch(e_n)
+                    assert st_n == 200
+                assert StoreReader(conn).get_incident(inc2_id).controller_op_count == 19
+
+                def reserve_last_slot(_: int) -> ActionEnvelope | None:
+                    envelope = _envelope(
+                        str(uuid4()), inc2_id, lease2.lease_id,
+                        {"name": "inspect_revision", "arguments": {}}, route=init_route,
+                    )
+                    other_conn = connect_sqlite(cfg.db_path)
+                    try:
+                        ControllerStore(other_conn).record_action_intent(envelope)
+                    except BudgetExceededError:
+                        return None
+                    finally:
+                        other_conn.close()
+                    return envelope
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    charged = [envelope for envelope in pool.map(reserve_last_slot, range(2)) if envelope]
+                assert len(charged) == 1
+                e_20 = charged[0]
+                ctrl.record_action_intent(e_20)
+                st_20, rec_20 = worker.dispatch(e_20)
+                assert st_20 == 200 and rec_20.phase == "FINISHED"
+                assert StoreReader(conn).get_incident(inc2_id).controller_op_count == 20
+
+                # Duplicate replay of 20th succeeds without exceeding cap.
+                st_20_dup, rec_20_dup = worker.dispatch(e_20)
+                assert st_20_dup == 200 and rec_20_dup == rec_20
+
+                # 21st rejected by ControllerStore and direct broker check.
+                e_21 = _envelope(
+                    str(uuid4()),
+                    inc2_id,
+                    lease2.lease_id,
+                    {"name": "inspect_health", "arguments": {}},
+                    route=init_route,
+                )
+                with pytest.raises(BudgetExceededError):
+                    ctrl.record_action_intent(e_21, intended_effect="none")
+                with svc._gate:
+                    conn.execute(
+                        """
+                        INSERT INTO actions (
+                            action_id, incident_id, decision_id, operation, envelope_json,
+                            intent_sha256, phase, intended_effect, expected_route_json,
+                            created_at, updated_at
+                        ) VALUES (?, ?, NULL, 'inspect_health', ?, ?, 'INTENT_RECORDED', 'none', ?, ?, ?)
+                        """,
+                        (
+                            e_21.action_id,
+                            inc2_id,
+                            e_21.wire_bytes().decode("utf-8"),
+                            e_21.intent_sha256,
+                            init_route.wire_bytes().decode("utf-8"),
+                            T0,
+                            T0,
+                        ),
+                    )
+                    conn.commit()
+                with pytest.raises(RunnerProtocolError) as exc_21:
+                    worker.dispatch(e_21)
+                assert exc_21.value.status_code == 409 and exc_21.value.error.error.code == "BUDGET_EXCEEDED"
     finally:
         conn.close()

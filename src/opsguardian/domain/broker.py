@@ -58,6 +58,11 @@ class CreateArguments(Record):
     strategy: CatalogStrategy | TimeoutStrategy | KnownGoodStrategy
 
 
+CONTROLLER_INITIAL_DIAGNOSTICS = frozenset(
+    {"inspect_health", "inspect_revision", "inspect_diff", "inspect_dependency", "inspect_logs"}
+)
+
+
 _OPERATIONS = {
     "inspect_health": EmptyArguments,
     "inspect_logs": LogArguments,
@@ -122,11 +127,11 @@ class ActionEnvelope(Record):
         if self.operation.name in {
             "verify_candidate", "discard_candidate", "promote_candidate", "rollback_slot",
             "verify_active", "reconcile", "finalize_resolution",
-        } and self.decision_id is not None:
-            raise ValueError("controller lifecycle operation cannot carry a decision ID")
-        if self.operation.name.startswith("inspect_") or self.operation.name in {"create_candidate", "restart_dependency"}:
-            if self.decision_id is None:
-                raise ValueError("model operation requires a decision ID")
+        }:
+            if self.decision_id is not None:
+                raise ValueError("controller lifecycle operation cannot carry a decision ID")
+        elif self.decision_id is None and self.operation.name not in CONTROLLER_INITIAL_DIAGNOSTICS:
+            raise ValueError("model operation requires a decision ID")
         return self
 
 

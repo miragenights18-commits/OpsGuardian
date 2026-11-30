@@ -1,5 +1,6 @@
 """Typed HTTPX Unix-domain socket client (no TCP fallback, proxy inheritance, or blind retries)."""
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 import stat
@@ -88,14 +89,17 @@ class RunnerClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def _request(self, method: str, path: str, body: bytes | None = None) -> tuple[int, bytes]:
+    def _request(
+        self, method: str, path: str, body: bytes | None = None, *, timeout_s: float | None = None
+    ) -> tuple[int, bytes]:
         headers: dict[str, str] = {"Authorization": f"Bearer {self._token}"}
         if body is not None:
             if len(body) > MAX_REQUEST_BYTES:
                 raise RunnerTransportError("request exceeds 64 KiB cap")
             headers["Content-Type"] = "application/json"
         try:
-            with self._client.stream(method, path, content=body, headers=headers) as resp:
+            options = {"timeout": timeout_s} if timeout_s is not None else {}
+            with self._client.stream(method, path, content=body, headers=headers, **options) as resp:
                 chunks: list[bytes] = []
                 total = 0
                 for chunk in resp.iter_bytes():
@@ -124,17 +128,44 @@ class RunnerClient:
         except Exception as exc:
             raise RunnerTransportError(f"malformed broker response for {model.__name__}: {exc}") from exc
 
-    def dispatch(self, envelope: ActionEnvelope) -> tuple[int, Acceptance | Receipt]:
-        status, raw = self._request("POST", "/v1/dispatch", envelope.wire_bytes())
+    def dispatch(
+        self, envelope: ActionEnvelope, *, timeout_s: float | None = None
+    ) -> tuple[int, Acceptance | Receipt]:
+        status, raw = self._request("POST", "/v1/dispatch", envelope.wire_bytes(), timeout_s=timeout_s)
         if status == 202:
             return 202, self._parse(Acceptance, raw)
         if status == 200:
             return 200, self._parse(Receipt, raw)
         raise RunnerTransportError(f"unexpected dispatch status: {status}")
 
-    def get_receipt(self, action_id: str) -> Receipt:
-        _, raw = self._request("GET", f"/v1/receipts/{action_id}")
+    def get_receipt(self, action_id: str, *, timeout_s: float | None = None) -> Receipt:
+        _, raw = self._request("GET", f"/v1/receipts/{action_id}", timeout_s=timeout_s)
         return self._parse(Receipt, raw)
+
+    @staticmethod
+    async def read_control_with_deadline(
+        socket_path: Path, *, token: str, timeout_s: float
+    ) -> ControlSnapshot:
+        """Read monitor control state under a wall-clock deadline."""
+        try:
+            async with asyncio.timeout(timeout_s):
+                transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
+                async with httpx.AsyncClient(
+                    transport=transport, trust_env=False, follow_redirects=False, timeout=timeout_s
+                ) as client:
+                    async with client.stream(
+                        "GET", "http://opsguardian.uds/v1/control",
+                        headers={"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"},
+                    ) as response:
+                        response.raise_for_status()
+                        body = bytearray()
+                        async for chunk in response.aiter_raw():
+                            if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                                raise RunnerTransportError("broker control response exceeds 256 KiB cap")
+                            body.extend(chunk)
+                        return RunnerClient._parse(ControlSnapshot, bytes(body))
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise RunnerTransportError("broker control observation unavailable") from exc
 
     def get_control(self) -> ControlSnapshot:
         _, raw = self._request("GET", "/v1/control")

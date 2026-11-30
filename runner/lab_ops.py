@@ -507,8 +507,12 @@ class LabDockerOps:
             func_ok = (
                 q_code == 200
                 and isinstance(q_body, dict)
-                and q_body.get("total_cents") == 2400
-                and q_body.get("unit_price_cents") == 1200
+                and set(q_body) == {"sku", "quantity", "total_cents"}
+                and q_body["sku"] == "P100"
+                and type(q_body["quantity"]) is int
+                and q_body["quantity"] == 2
+                and type(q_body["total_cents"]) is int
+                and q_body["total_cents"] == 2400
             )
             return GatewayProbe(
                 reachable=True,

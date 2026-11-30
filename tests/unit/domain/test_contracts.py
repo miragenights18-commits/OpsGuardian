@@ -255,3 +255,108 @@ def test_candidate_verification_binds_candidate_artifact_and_epoch():
         receipt = Receipt(action_id=ID, phase="FINISHED", verification=verification | changes,
                           result=result("OK", "none") | {"candidate": candidate})
         assert receipt.has_passing_verification(intent) is (not changes)
+
+
+def test_adr0008_diagnostic_decision_id_and_canonical_digest():
+    allowed_no_dec = (
+        {"name": "inspect_health", "arguments": {}},
+        {"name": "inspect_revision", "arguments": {}},
+        {"name": "inspect_diff", "arguments": {}},
+        {"name": "inspect_dependency", "arguments": {}},
+        {"name": "inspect_logs", "arguments": {"component": "app", "lines": 50}},
+    )
+    for op in allowed_no_dec:
+        payload = dict(
+            protocol_version="2.3",
+            action_id=ID,
+            incident_id=ID,
+            target_id="orders-lab",
+            lease_id=ID,
+            generation=1,
+            expected_route=ROUTE,
+            deadline_at=STAMP,
+            policy_version="1",
+            operation=op,
+        )
+        env = ActionEnvelope.model_validate(payload | {"intent_sha256": canonical_sha256(payload)})
+        assert env.decision_id is None
+        assert "decision_id" not in env.intent_payload()
+        assert canonical_sha256(env.intent_payload()) == env.intent_sha256
+
+        with_dec = payload | {"decision_id": OTHER}
+        env_dec = ActionEnvelope.model_validate(with_dec | {"intent_sha256": canonical_sha256(with_dec)})
+        assert env_dec.decision_id == OTHER
+
+        with pytest.raises(ValidationError):
+            bad_null = payload | {"decision_id": None}
+            ActionEnvelope.model_validate(bad_null | {"intent_sha256": canonical_sha256(bad_null)})
+
+    for bad_log_args in (
+        {"component": "gateway", "lines": 10},
+        {"component": "app", "lines": 0},
+        {"component": "app", "lines": 101},
+        {"component": "app", "lines": True},
+        {"component": "app", "lines": 10, "extra": "x"},
+    ):
+        payload = dict(
+            protocol_version="2.3",
+            action_id=ID,
+            incident_id=ID,
+            target_id="orders-lab",
+            lease_id=ID,
+            generation=1,
+            expected_route=ROUTE,
+            deadline_at=STAMP,
+            policy_version="1",
+            operation={"name": "inspect_logs", "arguments": bad_log_args},
+        )
+        with pytest.raises(ValidationError):
+            ActionEnvelope.model_validate(payload | {"intent_sha256": canonical_sha256(payload)})
+
+    for op in (
+        {"name": "inspect_source", "arguments": {"file": "config"}},
+        {"name": "create_candidate", "arguments": {"strategy": {"kind": "known_good"}}},
+        {"name": "restart_dependency", "arguments": {}},
+    ):
+        payload = dict(
+            protocol_version="2.3",
+            action_id=ID,
+            incident_id=ID,
+            target_id="orders-lab",
+            lease_id=ID,
+            generation=1,
+            expected_route=ROUTE,
+            deadline_at=STAMP,
+            policy_version="1",
+            operation=op,
+        )
+        with pytest.raises(ValidationError):
+            ActionEnvelope.model_validate(payload | {"intent_sha256": canonical_sha256(payload)})
+
+    for op in (
+        {"name": "verify_candidate", "arguments": {"candidate_id": OTHER}},
+        {"name": "discard_candidate", "arguments": {"candidate_id": OTHER}},
+        {"name": "promote_candidate", "arguments": {"candidate_id": OTHER, "verification_id": ID}},
+        {"name": "rollback_slot", "arguments": {"promotion_action_id": ID}},
+        {"name": "verify_active", "arguments": {}},
+        {"name": "reconcile", "arguments": {}},
+        {
+            "name": "finalize_resolution",
+            "arguments": {"verification_id": ID, "outcome": "recovered", "expected_incident_version": 1},
+        },
+    ):
+        payload = dict(
+            protocol_version="2.3",
+            action_id=ID,
+            incident_id=ID,
+            target_id="orders-lab",
+            lease_id=ID,
+            generation=1,
+            expected_route=ROUTE,
+            deadline_at=STAMP,
+            policy_version="1",
+            decision_id=OTHER,
+            operation=op,
+        )
+        with pytest.raises(ValidationError):
+            ActionEnvelope.model_validate(payload | {"intent_sha256": canonical_sha256(payload)})

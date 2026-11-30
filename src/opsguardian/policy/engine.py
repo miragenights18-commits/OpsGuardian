@@ -7,6 +7,7 @@ from pydantic import Field
 
 from opsguardian.domain.actions import ModelProposal
 from opsguardian.domain.broker import (
+    CONTROLLER_INITIAL_DIAGNOSTICS,
     ActionEnvelope,
     BrokerOperation,
     ControlSnapshot,
@@ -227,6 +228,7 @@ def authorize_broker_operation(
     *,
     decision_id: str,
     expected_route: RouteRef,
+    bound_decision_id: str | None = None,
     proposed_candidate_id: str | None = None,
     proposed_action_id: str | None = None,
     safety: bool = False,
@@ -251,8 +253,16 @@ def authorize_broker_operation(
             return _deny(decision_id, pv, "BUDGET_EXCEEDED")
 
     if op.startswith("inspect_"):
-        if inc.state != "INVESTIGATING" or inc.tool_count >= 24:
-            return _deny(decision_id, pv, "INVALID_STATE" if inc.state != "INVESTIGATING" else "BUDGET_EXCEEDED")
+        if inc.state != "INVESTIGATING":
+            return _deny(decision_id, pv, "INVALID_STATE")
+        if bound_decision_id is not None:
+            if inc.tool_count >= 24:
+                return _deny(decision_id, pv, "BUDGET_EXCEEDED")
+            return _allow(decision_id, pv)
+        if op not in CONTROLLER_INITIAL_DIAGNOSTICS:
+            return _deny(decision_id, pv, "INVALID_STATE")
+        if inc.controller_op_count >= 20:
+            return _deny(decision_id, pv, "BUDGET_EXCEEDED")
         return _allow(decision_id, pv)
 
     if op == "create_candidate":

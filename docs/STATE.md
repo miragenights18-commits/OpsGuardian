@@ -1,12 +1,12 @@
 # Project state — v2.3.0
 
-Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator approved guarded retry and routine development decisions. G1 (A01a + A01b), G2 (A02a + A02b), and G3 (A03a + A03b) are VERIFIED. Next ticket is A06a.
+Architecture 2.3.0 and wire 2.3 remain adopted. ADR 0008 clarifies controller-owned initial diagnostics under the existing wire contract. G1, G2, G3, and the A06a minimum safety gate retain their verified checkpoints.
 
 ## A00 decisions and pending checks
 
 - Approved host: Ubuntu 26.04.1 LTS on x86-64 WSL2. Use `python3.12` explicitly (3.12.16 observed); system `python3` is 3.14.4. The checkout is on ext4 and was mounted read-only during preflight.
 - Approved namespaces and default loopback ports: `opsguardian-live` uses 8080/18080 and `opsguardian-test` uses 8081/18081 for control/gateway respectively. G2 must validate host port availability and nonoverlapping Docker subnets before finalizing network configuration, then verify Docker feasibility and actual isolation.
-- Provider, model and spending approval are deferred until A04b. Official Trap Pack request is unconfirmed and remains pending. Availability of the pack is a G8 dependency.
+- A04b and subsequent tickets are restricted to Gemini Developer API free tier under the approved configuration with zero actual spend. Each real run requires separate authorization and operator attestation of a dedicated billing-disabled project. Official Trap Pack request is unconfirmed and remains pending. Availability of the pack is a G8 dependency.
 - Amended G0 verified. Operator reaffirmed ADR 0005 for all pre-G8 tickets. Organizer provenance and execution evidence are due at G8.
 
 | Ticket | Status | Evidence |
@@ -19,8 +19,8 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A03a | VERIFIED | Conditional acceptance satisfied (partial G3 only). 96 unit tests (66 domain, 12 store, 8 lab, 3 policy/registry, 7 runner UDS) passed on Python 3.12.16; committed (`89d25c26a2f2ad8596010fc49337557b28e22023`). |
 | A03b | VERIFIED | Conditional acceptance satisfied for G3. 106 unit tests (15.18s) and 1 real Docker/UDS G3 integration test (70.85s) passed on Python 3.12.16 in `opsguardian-test`. |
 | A06a | VERIFIED | Conditional acceptance satisfied (minimum safety gate only, not full G6; `A06b` remains). 118 unit tests (`19.50s`) plus real Docker A06a (`47.59s`) and G3 (`77.81s`) integration tests passed on Python 3.12.16 in `opsguardian-test`. |
-| A04a | NOT_STARTED | none |
-| A04b | NOT_STARTED | none |
+| A04a | VERIFIED | Operator conditional acceptance satisfied for partial G4. ADR 0008, 131 units, real A04a/G3/A06a/G2 and an isolated A06a repeat passed. |
+| A04b | BLOCKED | Free-tier-only Gemini settings approved. Reference-cost accounting requires a separate ADR decision. No A04b implementation or provider request. |
 | A05 | NOT_STARTED | none |
 | A06b | NOT_STARTED | none |
 | A07a | NOT_STARTED | none |
@@ -28,7 +28,18 @@ Architecture 2.3.0 and wire 2.3 are frozen under ADRs 0001–0007. Operator appr
 | A08 | NOT_STARTED | none |
 | A09 | NOT_STARTED | none |
 
-Next: Implement A04a (automatic monitor and fixed bounded incident lifecycle before A04b model adapter).
+Next: Operator decision on free-tier reference accounting before A04b. Full G4 requires real unattended recovery and human acceptance.
+
+## A04a progress
+
+- 2026-11-30T05:24:13Z — A04a IN_PROGRESS for conditional acceptance on `42949a2`, covering F01/F02/F05 detection/F06/F11 and S13/S19/S20/S30/S38/S40/S41, plus scope and durable intent checks under ADR 0008.
+
+- 2026-11-29T18:08:00Z — A04a IN_PROGRESS on A06a checkpoint `42949a2`. Plan covers `F01`, `F02`, semantic quote regression trigger, `F06`, `F11`, `S38`, `S40`, `S41`, stale generation/route & pending operator/route operation filtering, non-overlapping bounded polling, episode suppression & rearm isolation, startup non-resumption, lease acquisition & autonomous `INVESTIGATING` `inspect_*` collection under ADR 0004 annex (`decision_id` omitted cleanly), and clean heartbeat shutdown/handoff.
+- 2026-11-29T18:17:00Z — A04a BLOCKED on proposed `docs/adr/0008-controller-initial-diagnostics-authority.md`. Implemented `src/opsguardian/policy/redaction.py`, `src/opsguardian/monitor/` (`probes.py`, `lifecycle.py`, `scheduler.py`), `src/opsguardian/store/controller.py` & `src/opsguardian/policy/engine.py` hardening (`pending_operator`, `reconciled`, `sample.route` healthy guard, `controller_op_count < 20`), `tests/unit/monitor/test_monitor_and_lifecycle.py`, and `tests/integration/monitor/test_a04a_monitor_integration.py`. Passed 125 unit tests (`20.13s`) and real Docker A04a integration (`9.95s`); however, frozen `ActionEnvelope.check_intent` (`src/opsguardian/domain/broker.py:127-129`) and `BrokerStore._validate_operation_admission_in_tx` (`src/opsguardian/store/broker.py:625`) reject `inspect_*` without a bound `decisions` row (`decision_id`), blocking controller-initiated `INVESTIGATING` diagnostics without fabricating a `Decision`. Operator ADR 0008 decision requested; `A04b` not started.
+
+- 2026-11-30T05:09:26Z — A04a IMPLEMENTED_UNVERIFIED at `42949a2991168bb88d1e79048a052ae8bf6bf1b2` (main, uncommitted). ADR 0008 Option A, per-action durable admission, fixed diagnostics, evidence handoff and broker-owned closure exercised. Final unit run 131 passed. A04a/G3/G2 passed against the final code; isolated A06a rerun passed after lease-expiry interruption. Scoped Docker cleanup confirmed. See HANDOFF for commands, acceptance mapping and failure evidence.
+
+- 2026-11-30T07:55:33Z — A04a VERIFIED under conditional operator approval. 131 unit tests passed in 22.88s. Four real Docker integrations passed in 195.14s, and an isolated A06a repeat passed in 44.07s. The barrier regression renews the live lease and fences it with STOP while dispatch capacity is saturated. Known prior UTC discontinuity and diagnostic limitations are recorded in HANDOFF.
 
 ## A06a progress
 

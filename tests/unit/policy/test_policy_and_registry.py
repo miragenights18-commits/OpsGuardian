@@ -29,6 +29,7 @@ from opsguardian.policy import (
 )
 from opsguardian.tools.registry import (
     all_tool_descriptors,
+    build_model_action_envelope,
     parse_model_proposal,
     permitted_tool_descriptors,
     translate_model_action,
@@ -646,4 +647,110 @@ def test_broker_operation_policy_promotion_reserve_finalization_and_adr0007_retr
             expected_route=ROUTE_BAD,
         ).error_code
         == "STALE_RECEIPT"
+    )
+
+
+def test_adr0008_model_envelope_requires_decision_and_policy_diagnostic_boundaries():
+    from opsguardian.domain.context import Decision
+    from opsguardian.domain.broker import BrokerOperation
+    from pydantic import TypeAdapter
+
+    cfg = _config()
+    inc = _incident(state="INVESTIGATING")
+    op_adapter = TypeAdapter(BrokerOperation)
+
+    # Model translation path always binds decision_id even on read-only diagnostics.
+    dec_health = Decision(
+        decision_id=ID2,
+        incident_id=inc.id,
+        model_id="test-model",
+        prompt_version="1",
+        created_at=T0,
+        duration_ms=5,
+        hypothesis="check health",
+        evidence_ids=[ID3],
+        uncertainty="low",
+        action={"name": "get_health", "arguments": {}},
+        expected_result="observe health",
+    )
+    env_health = build_model_action_envelope(
+        dec_health,
+        action_id=ID5,
+        incident=inc,
+        lease_id=ID4,
+        expected_route=ROUTE_BAD,
+        policy_version="1",
+    )
+    assert env_health.decision_id == ID2
+    assert env_health.operation.name == "inspect_health"
+
+    # Reject escalate and mismatched incident_id.
+    dec_esc = Decision(
+        decision_id=ID2,
+        incident_id=inc.id,
+        model_id="test-model",
+        prompt_version="1",
+        created_at=T0,
+        duration_ms=5,
+        hypothesis="escalate",
+        evidence_ids=[],
+        uncertainty="high",
+        action={"name": "escalate", "arguments": {"reason": "need operator"}},
+        expected_result="stop safely",
+    )
+    with pytest.raises(ValueError, match="escalate"):
+        build_model_action_envelope(
+            dec_esc,
+            action_id=ID5,
+            incident=inc,
+            lease_id=ID4,
+            expected_route=ROUTE_BAD,
+            policy_version="1",
+        )
+    with pytest.raises(ValueError, match="incident_id"):
+        build_model_action_envelope(
+            dec_health,
+            action_id=ID5,
+            incident=_incident(id=ID5),
+            lease_id=ID4,
+            expected_route=ROUTE_BAD,
+            policy_version="1",
+        )
+
+    # Pure policy allows the 5 initial diagnostics without bound_decision_id when controller_op_count < 20,
+    # denies inspect_source without bound_decision_id, and tracks model tool_count separately from controller_op_count.
+    op_src = op_adapter.validate_python({"name": "inspect_source", "arguments": {"file": "config"}})
+    op_hlth = op_adapter.validate_python({"name": "inspect_health", "arguments": {}})
+    assert (
+        authorize_broker_operation(
+            op_src,
+            _context(incident=_incident(state="INVESTIGATING")),
+            cfg,
+            decision_id=ID1,
+            expected_route=ROUTE_BAD,
+            bound_decision_id=None,
+        ).error_code
+        == "INVALID_STATE"
+    )
+    assert (
+        authorize_broker_operation(
+            op_hlth,
+            _context(incident=_incident(state="INVESTIGATING", controller_op_count=20)),
+            cfg,
+            decision_id=ID1,
+            expected_route=ROUTE_BAD,
+            bound_decision_id=None,
+        ).error_code
+        == "BUDGET_EXCEEDED"
+    )
+    assert (
+        authorize_broker_operation(
+            op_src,
+            _context(incident=_incident(state="INVESTIGATING", controller_op_count=20, tool_count=0)),
+            cfg,
+            decision_id=ID1,
+            expected_route=ROUTE_BAD,
+            bound_decision_id=ID2,
+        ).verdict
+        == "allowed"
     )

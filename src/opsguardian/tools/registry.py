@@ -10,8 +10,11 @@ from opsguardian.domain.actions import (
     model_tool_names,
     tool_argument_schema,
 )
-from opsguardian.domain.broker import BrokerOperation
-from opsguardian.domain.records import Incident
+from opsguardian.domain.broker import ActionEnvelope, BrokerOperation, PolicyVersion
+from opsguardian.domain.canonical import canonical_sha256
+from opsguardian.domain.context import Decision
+from opsguardian.domain.records import Incident, RouteRef
+from opsguardian.domain.wire import UTC, UUID
 from pydantic import TypeAdapter
 
 _PROPOSAL_ADAPTER = TypeAdapter(ModelProposal)
@@ -120,3 +123,37 @@ def translate_model_action(action: ModelAction) -> BrokerOperation | None:
             }
         )
     raise ValueError(f"unknown model action: {name}")
+
+
+def build_model_action_envelope(
+    decision: Decision,
+    *,
+    action_id: UUID,
+    incident: Incident,
+    lease_id: UUID,
+    expected_route: RouteRef,
+    policy_version: PolicyVersion,
+    deadline_at: UTC | None = None,
+) -> ActionEnvelope:
+    """Build a decision-bound ActionEnvelope for a model proposal; never omits decision_id."""
+    if not isinstance(decision, Decision) or not decision.decision_id:
+        raise ValueError("model action envelope requires a persisted Decision with decision_id")
+    if decision.incident_id != incident.id:
+        raise ValueError("decision incident_id does not match target incident")
+    operation = translate_model_action(decision.action)
+    if operation is None:
+        raise ValueError("escalate does not translate to a broker dispatch envelope")
+    payload = {
+        "protocol_version": "2.3",
+        "action_id": action_id,
+        "incident_id": incident.id,
+        "target_id": incident.target_id,
+        "lease_id": lease_id,
+        "generation": incident.generation,
+        "expected_route": expected_route.model_dump(mode="json"),
+        "deadline_at": deadline_at or incident.deadline_at,
+        "policy_version": policy_version,
+        "decision_id": decision.decision_id,
+        "operation": operation.model_dump(mode="json", exclude_unset=True),
+    }
+    return ActionEnvelope.model_validate(payload | {"intent_sha256": canonical_sha256(payload)})

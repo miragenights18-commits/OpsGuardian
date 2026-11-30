@@ -34,7 +34,7 @@ Each gate is independent proof, not just files existing. One coding assistant, o
 | G8 / A08 | G5,G6,G7 | Official Trap Pack provenance, required cases, actual evaluation and permitted publication of results; live benchmark and clean clone under 15 min target; secret scan; failures documented. |
 | G9 / A09 | G8 | Public repo license and judge docs, actual traces, demo <=3 min, submission metadata verified; freeze. |
 
-A01a partial G1, G3, G6 and G7 also require the named regressions in the accepted ADR 0004 annex.
+A01a partial G1, G3, G6 and G7 also require the named regressions in the accepted ADR 0004 annex, and A04a/G3 diagnostic authority follows accepted ADR 0008 (Option A).
 
 Work sequentially. Do not start UI before A07a. Do not defer all safety until after live integration; minimum authorization and isolation are preconditions of first live mutation. P1 only after G6/G7 verified and enough time to rerun G8. Remaining time is limited; if feature must be cut, keep real end-to-end P0, verification, stop, logs, Trap Pack, docs and demo. Do not claim missing features. Reserve several hours for clean clone and submission.
 

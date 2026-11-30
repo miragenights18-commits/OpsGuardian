@@ -120,9 +120,16 @@ class ControllerStore:
                 },
             )
 
+            pending_operator = bool(
+                self.conn.execute(
+                    "SELECT 1 FROM operator_operations WHERE phase IN ('ACCEPTED', 'RUNNING') LIMIT 1"
+                ).fetchone()
+            )
             stale = (
                 sample.generation != ctrl_row["generation"]
                 or pending_op
+                or pending_operator
+                or not bool(ctrl_row["reconciled"])
                 or (sample.route is not None and sample.route != current_route)
             )
             if stale or ctrl_row["state"] != "RUNNING":
@@ -130,7 +137,12 @@ class ControllerStore:
             if episode.active_incident_id is not None or lease_row is not None:
                 return episode, None, False
 
-            healthy = sample.process_ok and sample.ready_ok and sample.functional_ok
+            healthy = (
+                sample.route is not None
+                and sample.process_ok
+                and sample.ready_ok
+                and sample.functional_ok
+            )
             if healthy:
                 new_healthy = episode.healthy_streak + 1
                 new_failure = 0
@@ -184,8 +196,30 @@ class ControllerStore:
                     False,
                 )
 
+            if sample.route is None:
+                self.conn.execute(
+                    """
+                    UPDATE monitor_episodes
+                    SET healthy_streak = 0, updated_at = ?
+                    WHERE target_id = ?
+                    """,
+                    (sample.observed_at, sample.target_id),
+                )
+                return (
+                    Episode(
+                        target_id=episode.target_id,
+                        episode_id=episode.episode_id,
+                        failure_streak=episode.failure_streak,
+                        healthy_streak=0,
+                        suppressed=episode.suppressed,
+                        active_incident_id=None,
+                    ),
+                    None,
+                    False,
+                )
+
             new_failure = episode.failure_streak + 1
-            if new_failure < failure_threshold or sample.route is None:
+            if new_failure < failure_threshold:
                 self.conn.execute(
                     """
                     UPDATE monitor_episodes

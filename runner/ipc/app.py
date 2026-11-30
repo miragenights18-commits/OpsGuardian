@@ -163,6 +163,10 @@ def _map_validation_error(exc: Exception, *, parsed: Any = None) -> JSONResponse
 def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredentials) -> FastAPI:
     """Build the FastAPI UDS broker protocol application."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    # Long broker operations use the default worker pool. Keep each safety path
+    # independently schedulable while that pool is busy.
+    heartbeat_workers = anyio.CapacityLimiter(1)
+    stop_workers = anyio.CapacityLimiter(1)
 
     def _auth(request: Request, allowed: frozenset[Role]) -> Role:
         auth_headers = request.headers.getlist("authorization")
@@ -224,7 +228,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = StopRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        status_code, snap = await anyio.to_thread.run_sync(service.stop, req)
+        status_code, snap = await anyio.to_thread.run_sync(service.stop, req, limiter=stop_workers)
         return _json_response(status_code, snap)
 
     @app.post("/v1/control/reset")
@@ -268,7 +272,7 @@ def create_broker_app(service: BrokerProtocolService, credentials: BrokerCredent
             req = LeaseHeartbeatRequest.model_validate(parsed)
         except Exception as exc:
             return _map_validation_error(exc)
-        hb_res = await anyio.to_thread.run_sync(service.heartbeat_lease, req)
+        hb_res = await anyio.to_thread.run_sync(service.heartbeat_lease, req, limiter=heartbeat_workers)
         return _json_response(200, hb_res)
 
     @app.post("/v1/lease/release")

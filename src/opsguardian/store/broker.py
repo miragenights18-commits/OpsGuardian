@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 
 from opsguardian.domain.actions import ModelAction
 from opsguardian.domain.broker import (
+    CONTROLLER_INITIAL_DIAGNOSTICS,
     Acceptance,
     ActionEnvelope,
     BrokerOperation,
@@ -609,6 +610,7 @@ class BrokerStore:
         self,
         envelope: ActionEnvelope,
         *,
+        action_row: sqlite3.Row,
         ctrl: sqlite3.Row,
         incident: Incident,
         current_route: RouteRef,
@@ -622,9 +624,39 @@ class BrokerStore:
         if op.startswith("inspect_"):
             if incident.state != "INVESTIGATING":
                 raise InvalidStateError(f"{op} requires incident state INVESTIGATING")
-            self._validate_decision_binding_in_tx(
-                envelope, current_route, require_current_route_evidence=False
-            )
+            if envelope.decision_id is not None:
+                self._validate_decision_binding_in_tx(
+                    envelope, current_route, require_current_route_evidence=False
+                )
+                return
+            if op not in CONTROLLER_INITIAL_DIAGNOSTICS:
+                raise InvalidStateError(f"{op} requires a bound decision_id")
+            if incident.lease_id != envelope.lease_id:
+                raise LeaseLostError("controller diagnostic requires the incident's current lease")
+            if action_row["decision_id"] is not None:
+                raise IntentConflictError("persisted action intent carries unexpected decision_id")
+            if incident.controller_op_count < 1 or incident.controller_op_count > 20:
+                raise BudgetExceededError(
+                    "autonomous controller diagnostics require 1 <= controller_op_count <= 20"
+                )
+            # record_action_intent commits this event, the action, and its charge together.
+            charged_intent = self.conn.execute(
+                """
+                SELECT 1 FROM audit_events
+                WHERE action_id = ? AND incident_id = ? AND generation = ?
+                  AND actor = 'controller' AND event_type = 'ACTION_INTENT'
+                LIMIT 1
+                """,
+                (envelope.action_id, incident.id, envelope.generation),
+            ).fetchone()
+            if charged_intent is None:
+                raise BudgetExceededError("controller diagnostic lacks a durable action charge")
+            if (
+                action_row["phase"] != "INTENT_RECORDED"
+                or action_row["intended_effect"] != "none"
+                or action_row["envelope_json"] != envelope.wire_bytes().decode("utf-8")
+            ):
+                raise IntentConflictError("persisted controller diagnostic does not match intent")
             return
 
         if op == "create_candidate":
@@ -1063,6 +1095,7 @@ class BrokerStore:
 
             self._validate_operation_admission_in_tx(
                 envelope,
+                action_row=action_row,
                 ctrl=ctrl,
                 incident=incident,
                 current_route=current_route,
@@ -1867,6 +1900,23 @@ class BrokerStore:
                     raise LeaseLostError("lease_id required unless DETECTED with no admitted effects")
             elif held_lease is not None and held_lease["lease_id"] != lease_id:
                 raise LeaseLostError("lease_id mismatch on close_incident")
+
+            if terminal_state == "ESCALATED" and before.state == "INVESTIGATING":
+                pending = self.conn.execute(
+                    """
+                    SELECT 1 FROM broker_receipts
+                    WHERE incident_id = ? AND phase IN ('ACCEPTED', 'RUNNING', 'UNKNOWN')
+                    LIMIT 1
+                    """,
+                    (incident_id,),
+                ).fetchone()
+                if pending is not None or not bool(ctrl["reconciled"]):
+                    raise InvalidStateError("cannot escalate with outstanding or unknown broker effects")
+                if held_lease is not None and (
+                    held_lease["generation"] != generation
+                    or parse_utc_ms(stamp) >= parse_utc_ms(held_lease["expires_at"])
+                ):
+                    raise LeaseLostError("cannot escalate under an expired or stale lease")
 
             payload = before.model_dump(mode="json", exclude_unset=True)
             payload.update(
